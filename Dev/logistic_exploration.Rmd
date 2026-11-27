@@ -1,0 +1,964 @@
+---
+title: "Logistic exploration"
+subtitle: "MSDS 6372: Jacob Turner"
+author: "Aaron Powell"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    toc_depth: 3
+    df_print: paged
+    code_folding: show
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE)
+options(scipen = 999)
+```
+
+## Criteria
+
+This file fits three additive logistic models on the training contacts from `bank-full.csv`. 
+
+- The full additive model enters every pre-call predictor.
+- The best simple model is the minimum-AIC model in the class of one continuous predictor plus one categorical predictor.
+- The most parsimonious model is the unpenalized logistic refit of the columns the lasso keeps at `lambda.1se`.
+
+`duration` is excluded for data leakage issues
+
+```{r packages}
+library(tidyverse)
+library(car)
+library(glmnet)
+library(knitr)
+source("project_theme.r")
+
+wald_or <- function(fit) {
+  est <- coef(fit)
+  se <- sqrt(diag(vcov(fit)))
+  tibble(
+    term = names(est),
+    log_odds = est,
+    se = se,
+    odds_ratio = exp(est),
+    ci_low = exp(est - qnorm(0.975) * se),
+    ci_high = exp(est + qnorm(0.975) * se),
+    p_value = 2 * pnorm(-abs(est / se))
+  )
+}
+
+fit_scores <- function(name, fit) {
+  tibble(
+    model = name,
+    parameters = fit$rank,
+    residual_df = df.residual(fit),
+    residual_deviance = deviance(fit),
+    AIC = AIC(fit)
+  )
+}
+```
+
+## Extract and response
+
+Objective 1 uses `bank-full.csv`. That extract contains `balance` and a prior-contact coding in which `pdays == -1` matches `previous == 0`. 
+
+The sample unit is a telephone contact. The event is subscription to a long-term deposit. In factor `subscribe`, the first level is `no` and the second level is `yes`, so the binomial model is the probability of subscription.
+
+```{r ingest}
+bank <- read.csv("../Data/bank-full.csv", sep = ";")
+stopifnot(sum(is.na(bank)) == 0, sum(duplicated(bank)) == 0)
+
+bank <- bank %>%
+  mutate(
+    subscribe = factor(ifelse(y == "yes", "yes", "no"), levels = c("no", "yes"))
+  )
+stopifnot(levels(bank$subscribe)[1] == "no")
+```
+
+`bank-full.csv` has `r nrow(bank)` contacts and `r sum(duplicated(bank))` duplicate rows. The subscription proportion is `r round(mean(bank$subscribe == "yes"), 4)` (binomial standard error `r round(sqrt(mean(bank$subscribe == "yes") * (1 - mean(bank$subscribe == "yes")) / nrow(bank)), 4)`).
+
+## Training and validation split
+
+The validation sample is `bank.csv`: 10% sample drawn from `bank-full.csv`, same as publisher's for reproducibility. The training sample is the remaining contacts in `bank-full.csv`. The models below are fit to the training sample. 
+
+```{r split}
+valid_raw <- read.csv("../Data/bank.csv", sep = ";")
+raw_names <- names(valid_raw)
+stopifnot(setequal(raw_names, setdiff(names(bank), "subscribe")))
+stopifnot(nrow(anti_join(valid_raw, bank[raw_names], by = raw_names)) == 0)
+
+valid <- valid_raw %>%
+  mutate(
+    subscribe = factor(ifelse(y == "yes", "yes", "no"), levels = c("no", "yes"))
+  )
+train <- anti_join(bank, valid_raw, by = raw_names)
+stopifnot(
+  nrow(train) + nrow(valid) == nrow(bank),
+  nrow(semi_join(train, valid_raw, by = raw_names)) == 0
+)
+
+pdays_center <- median(train$pdays[train$pdays != -1])
+age_center <- mean(train$age)
+month_levels <- c(
+  "jan", "feb", "mar", "apr", "may", "jun",
+  "jul", "aug", "sep", "oct", "nov", "dec"
+)
+loess_span <- 0.5
+
+saveRDS(
+  list(
+    train_file = "bank-full.csv",
+    valid_file = "bank.csv",
+    n_train = nrow(train),
+    n_valid = nrow(valid),
+    pdays_center = pdays_center,
+    age_center = age_center,
+    month_levels = month_levels
+  ),
+  "objective1_train_idx.rds"
+)
+
+split_summary <- tibble(
+  sample = c("bank-full.csv", "training", "validation, bank.csv"),
+  n = c(nrow(bank), nrow(train), nrow(valid)),
+  subscriptions = c(
+    sum(bank$subscribe == "yes"),
+    sum(train$subscribe == "yes"),
+    sum(valid$subscribe == "yes")
+  )
+) %>%
+  mutate(
+    proportion = subscriptions / n,
+    se = sqrt(proportion * (1 - proportion) / n)
+  )
+kable(split_summary, digits = 4)
+```
+
+The training sample has `r nrow(train)` contacts. The validation sample has `r nrow(valid)` contacts. The two sample proportions of subscription differ by `r round(abs(mean(train$subscribe == "yes") - mean(valid$subscribe == "yes")), 4)`.
+
+## Coding of the predictors
+
+`housing`, `loan`, and the omitted `default` use `no`, so the coefficient is the positive `yes` presence. `job`, `marital`, `education`, `contact`, and `month` use the modal training level. `poutcome` uses `unknown`, the level that marks no recorded previous outcome.
+
+`pdays == -1` is not a number of days. `pdays_c` equals 0 on those rows and equals `pdays` minus the training median of the positive values on the other rows. The training median is `r pdays_center` days. With `poutcome` in the same linear predictor, the `pdays_c` coefficient is the change per day of recorded delay, and the `unknown` level carries the never-contacted contacts. Those never-contacted contacts are coded as if the delay equalled the training median, so the intercept is not a client with a delay of zero.
+
+```{r code-factors}
+code_predictors <- function(df) {
+  df %>%
+    mutate(
+      job = relevel(factor(job), ref = "blue-collar"),
+      marital = relevel(factor(marital), ref = "married"),
+      education = relevel(factor(education), ref = "secondary"),
+      default = relevel(factor(default), ref = "no"),
+      housing = relevel(factor(housing), ref = "no"),
+      loan = relevel(factor(loan), ref = "no"),
+      contact = relevel(factor(contact), ref = "cellular"),
+      month = relevel(factor(month, levels = month_levels), ref = "may"),
+      poutcome = relevel(factor(poutcome), ref = "unknown"),
+      pdays_c = ifelse(pdays == -1, 0, pdays - pdays_center),
+      age_c = age - age_center
+    )
+}
+train <- code_predictors(train)
+valid <- code_predictors(valid)
+
+tibble(
+  check = c(
+    "training rows with pdays == -1",
+    "training rows with previous == 0",
+    "training rows with both",
+    "training rows with poutcome unknown and previous > 0",
+    "training rows with previous > 20"
+  ),
+  n = c(
+    sum(train$pdays == -1),
+    sum(train$previous == 0),
+    sum(train$pdays == -1 & train$previous == 0),
+    sum(train$poutcome == "unknown" & train$previous > 0),
+    sum(train$previous > 20)
+  )
+) %>%
+  kable()
+```
+
+In `bank-full`, `housing` and `loan` are `yes` or `no`. This training sample has `r sum(as.character(train$housing) == "unknown")` contacts with `housing` unknown and `r sum(as.character(train$loan) == "unknown")` with `loan` unknown. The 990 rows in which both fields are `unknown`, and they are the same 990 rows, belong to `bank-additional-full.csv`. That cross-tabulation is in `Cleaning2.Rmd`. Those levels are not in the model below.
+
+## Age and balance on the log-odds scale
+
+Balance enters the models below as a straight line on the log-odds scale. Age does not. The three age curves in this section are fit to the training contacts only, with no other covariates. The loess span is `r loess_span`. The linear logistic model and the quadratic logistic model are nested, so the comparison is a likelihood-ratio test on one degree of freedom and a difference in training AIC.
+
+```{r age-shape, fig.width=8, fig.height=4.5}
+age_null <- glm(subscribe ~ 1, data = train, family = binomial)
+age_linear <- glm(subscribe ~ age, data = train, family = binomial)
+age_quad <- glm(subscribe ~ age + I(age^2), data = train, family = binomial)
+age_quad_c <- glm(subscribe ~ age_c + I(age_c^2), data = train, family = binomial)
+age_vertex <- unname(-coef(age_quad)[["age"]] / (2 * coef(age_quad)[["I(age^2)"]]))
+stopifnot(abs(AIC(age_quad) - AIC(age_quad_c)) < 1e-6)
+
+bind_rows(
+  fit_scores("Intercept only", age_null),
+  fit_scores("Linear age", age_linear),
+  fit_scores("Quadratic age", age_quad)
+) %>%
+  mutate(delta_AIC_from_quadratic = AIC - AIC(age_quad)) %>%
+  kable(digits = 1)
+
+age_lrt <- anova(age_linear, age_quad, test = "Chisq")
+tibble(
+  comparison = "Quadratic age versus linear age",
+  df = age_lrt$Df[2],
+  deviance_difference = age_lrt$Deviance[2],
+  p_value = format.pval(age_lrt[["Pr(>Chi)"]][2], digits = 3, eps = 0.0001)
+) %>%
+  kable(digits = 1)
+
+ggplot(train, aes(age, as.numeric(subscribe == "yes"))) +
+  geom_smooth(
+    aes(color = "Loess"),
+    method = "loess",
+    formula = y ~ x,
+    span = loess_span,
+    se = FALSE,
+    linewidth = 1
+  ) +
+  geom_smooth(
+    aes(color = "Linear logistic"),
+    method = "glm",
+    method.args = list(family = binomial),
+    formula = y ~ x,
+    se = FALSE,
+    linewidth = 1
+  ) +
+  geom_smooth(
+    aes(color = "Quadratic logistic"),
+    method = "glm",
+    method.args = list(family = binomial),
+    formula = y ~ x + I(x^2),
+    se = FALSE,
+    linewidth = 1
+  ) +
+  geom_vline(xintercept = age_vertex, linetype = "dashed", color = "#64748B") +
+  scale_color_manual(values = c(
+    "Loess" = "#253746",
+    "Linear logistic" = "#E07A5F",
+    "Quadratic logistic" = "#298C81"
+  )) +
+  scale_y_continuous(labels = scales::percent) +
+  labs(
+    title = "Subscription and age on the training sample",
+    subtitle = paste0(
+      "Loess span ", loess_span,
+      ". Dashed line is the quadratic minimum, age ", round(age_vertex, 1), "."
+    ),
+    x = "Age",
+    y = "Fitted probability of subscription",
+    color = NULL
+  ) +
+  theme_bank()
+```
+
+The quadratic coefficient on age squared is positive, so the fitted log-odds reach a minimum at age `r round(age_vertex, 1)`. The linear fit averages the two arms of that curve. Training AIC falls by `r round(AIC(age_linear) - AIC(age_quad), 1)` when the square is added. The likelihood-ratio statistic is `r round(age_lrt$Deviance[2], 1)` on `r age_lrt$Df[2]` degree of freedom.
+
+Centering does not change the fitted curve. `age_c` is age minus the training mean, `r round(age_center, 2)` years, and `I(age_c^2)` is the square of `age_c`. The AIC of `subscribe ~ age_c + I(age_c^2)` equals the AIC of `subscribe ~ age + I(age^2)`. Under the centered parameterization the linear coefficient is the log-odds slope at the training mean age. Under the uncentered parameterization that same coefficient is the slope at age 0, which is outside the sample. The full additive model uses the centered form. A single odds ratio per year of age is not defined for the quadratic. The slope at a stated age is.
+
+```{r balance-shape, fig.width=8, fig.height=4.5}
+balance_window <- quantile(train$balance, c(0.01, 0.99))
+
+ggplot(train, aes(balance, as.numeric(subscribe == "yes"))) +
+  geom_smooth(
+    aes(color = "Loess"),
+    method = "loess",
+    formula = y ~ x,
+    span = loess_span,
+    se = FALSE,
+    linewidth = 1
+  ) +
+  geom_smooth(
+    aes(color = "Linear logistic"),
+    method = "glm",
+    method.args = list(family = binomial),
+    formula = y ~ x,
+    se = FALSE,
+    linewidth = 1
+  ) +
+  coord_cartesian(xlim = balance_window) +
+  scale_color_manual(values = c(
+    "Loess" = "#253746",
+    "Linear logistic" = "#E07A5F"
+  )) +
+  scale_x_continuous(labels = scales::comma) +
+  scale_y_continuous(labels = scales::percent) +
+  labs(
+    title = "Subscription and balance on the training sample",
+    subtitle = "Plotting window is the 0.01 and 0.99 quantiles of training balance.",
+    x = "Average yearly balance (euros)",
+    y = "Fitted probability of subscription",
+    color = NULL
+  ) +
+  theme_bank()
+```
+
+## Contact history and calendar
+
+`campaign` counts contacts in the current campaign and starts at 1, so a bin of 0, 1, and greater is not a partition of this variable. The candidate bin is 1, 2, and 3 or more. `previous` does contain 0. Its candidate bin is 0, 1, and 2 or more. The 2-or-more bin also collects the long right tail. A smooth calendar coding uses a sine and a cosine of month and of day of month. The month factor is the alternative that does not force the log-odds into one annual wave.
+
+The original coding stays unless a candidate lowers training AIC by more than 2. The history block and the calendar block are compared separately. Each comparison holds the other block at its original coding, and holds the client terms fixed.
+
+```{r engineer}
+add_engineered <- function(df) {
+  df %>%
+    mutate(
+      previous_bin = factor(
+        case_when(previous == 0 ~ "0", previous == 1 ~ "1", TRUE ~ "2+"),
+        levels = c("0", "1", "2+")
+      ),
+      campaign_bin = factor(
+        case_when(campaign == 1 ~ "1", campaign == 2 ~ "2", TRUE ~ "3+"),
+        levels = c("1", "2", "3+")
+      ),
+      day_bin = factor(
+        case_when(day <= 10 ~ "1-10", day <= 20 ~ "11-20", TRUE ~ "21-31"),
+        levels = c("1-10", "11-20", "21-31")
+      ),
+      month_num = match(as.character(month), month_levels),
+      month_sin = sin(2 * pi * month_num / 12),
+      month_cos = cos(2 * pi * month_num / 12),
+      day_sin = sin(2 * pi * day / 31),
+      day_cos = cos(2 * pi * day / 31)
+    )
+}
+train <- add_engineered(train)
+valid <- add_engineered(valid)
+
+bind_rows(
+  train %>% count(previous_bin) %>% transmute(variable = "previous_bin", level = as.character(previous_bin), n),
+  train %>% count(campaign_bin) %>% transmute(variable = "campaign_bin", level = as.character(campaign_bin), n),
+  train %>% count(day_bin) %>% transmute(variable = "day_bin", level = as.character(day_bin), n)
+) %>%
+  kable()
+
+client_rhs <- paste(
+  "age_c + I(age_c^2) + job + marital + education + default + balance +",
+  "housing + loan + contact"
+)
+history_rhs <- c(
+  numeric = "campaign + previous + pdays_c + poutcome",
+  bins_and_pdays = "campaign_bin + previous_bin + pdays_c + poutcome",
+  bins_no_pdays = "campaign_bin + previous_bin + poutcome"
+)
+time_rhs <- c(
+  month_and_day = "month + day",
+  month_and_day_bin = "month + day_bin",
+  harmonic = "month_sin + month_cos + day_sin + day_cos"
+)
+
+coding_aic <- function(label, rhs) {
+  fit <- glm(as.formula(paste("subscribe ~", rhs)), data = train, family = binomial)
+  tibble(coding = label, parameters = fit$rank, AIC = AIC(fit))
+}
+
+history_scores <- bind_rows(lapply(names(history_rhs), function(name) {
+  coding_aic(name, paste(client_rhs, history_rhs[[name]], "month + day", sep = " + "))
+}))
+time_scores <- bind_rows(lapply(names(time_rhs), function(name) {
+  coding_aic(
+    name,
+    paste(client_rhs, history_rhs[["numeric"]], time_rhs[[name]], sep = " + ")
+  )
+}))
+
+pick_coding <- function(scores) {
+  origin <- scores$AIC[1]
+  better <- scores %>% filter(AIC < origin - 2)
+  if (nrow(better) == 0) scores$coding[1] else better$coding[which.min(better$AIC)]
+}
+history_choice <- pick_coding(history_scores)
+time_choice <- pick_coding(time_scores)
+chosen_rhs <- paste(
+  client_rhs,
+  history_rhs[[history_choice]],
+  time_rhs[[time_choice]],
+  sep = " + "
+)
+
+kable(history_scores %>% mutate(chosen = coding == history_choice), digits = 1)
+kable(time_scores %>% mutate(chosen = coding == time_choice), digits = 1)
+```
+
+The history coding used below is `r history_choice`. The calendar coding used below is `r time_choice`. A difference of less than 2 AIC units leaves the original coding in place.
+
+## Full additive model
+
+The full additive model uses the history coding and the calendar coding selected above. Age enters as `age_c` and `I(age_c^2)`. `duration` stays out. The link is logit. The fit uses the training sample only. `summary()` lists every predictor in the call. This equation is the training comparison. It keeps coefficients whose Wald tests do not separate the log-odds from zero. The quoted contrasts later in the file come from the parsimonious refit.
+
+```{r full-model}
+stopifnot(
+  history_choice == "numeric",
+  time_choice == "month_and_day_bin"
+)
+full <- glm(
+  subscribe ~ age_c + I(age_c^2) + job + marital + education + default +
+    balance + housing + loan + contact +
+    campaign + previous + pdays_c + poutcome +
+    month + day_bin,
+  data = train,
+  family = binomial(link = "logit")
+)
+stopifnot(
+  full$converged,
+  full$rank == length(coef(full)),
+  identical(
+    attr(terms(full), "term.labels"),
+    c(
+      "age_c", "I(age_c^2)", "job", "marital", "education", "default",
+      "balance", "housing", "loan", "contact",
+      "campaign", "previous", "pdays_c", "poutcome",
+      "month", "day_bin"
+    )
+  )
+)
+
+full_age_line <- glm(
+  subscribe ~ age_c + job + marital + education + default +
+    balance + housing + loan + contact +
+    campaign + previous + pdays_c + poutcome +
+    month + day_bin,
+  data = train,
+  family = binomial(link = "logit")
+)
+age_square_lrt <- anova(full_age_line, full, test = "Chisq")
+
+tibble(
+  mean_fitted = mean(fitted(full)),
+  training_proportion = mean(train$subscribe == "yes"),
+  fitted_at_boundary = sum(fitted(full) < 1e-6 | fitted(full) > 1 - 1e-6)
+) %>%
+  kable(digits = 6)
+
+bind_rows(
+  fit_scores("Full model, linear age", full_age_line),
+  fit_scores("Full model, quadratic age", full)
+) %>%
+  mutate(delta_AIC_from_quadratic = AIC - AIC(full)) %>%
+  kable(digits = 1)
+```
+
+The mean fitted probability matches the training subscription proportion, which is the intercept constraint of a binomial model with a logit link. The count of training contacts with a fitted probability below \(10^{-6}\) or above \(1 - 10^{-6}\) is in the table above. With the other terms in the full model held in the equation, the square term still lowers training AIC by `r round(AIC(full_age_line) - AIC(full), 1)`. The likelihood-ratio statistic for that term is `r round(age_square_lrt$Deviance[2], 1)` on `r age_square_lrt$Df[2]` degree of freedom (`p` `r format.pval(age_square_lrt[["Pr(>Chi)"]][2], digits = 3, eps = 0.0001)`).
+
+```{r full-coefficients}
+summary(full)
+full_or <- wald_or(full) %>% filter(term != "(Intercept)")
+kable(full_or, digits = 4)
+weak_full <- full_or %>% filter(p_value > 0.05)
+kable(weak_full %>% select(term, log_odds, se, p_value), digits = 4)
+```
+
+The second table lists the full-model coefficients with a Wald p-value above 0.05. Those coefficients remain in the comparison equation. The contrasts quoted below come from the parsimonious refit.
+
+Intervals in the odds-ratio table are Wald intervals, \(\hat\beta \pm 1.96 \times \mathrm{SE}(\hat\beta)\), exponentiated. The quoted intervals in the interpretation section are profile intervals from the parsimonious refit.
+
+## Best simple model
+
+A simple model here has one continuous predictor and one categorical predictor, and nothing else. The continuous candidates are `age`, `balance`, `campaign`, `day`, `previous`, and `pdays_c`. The categorical candidates are `job`, `marital`, `education`, `default`, `housing`, `loan`, `contact`, `month`, and `poutcome`. That class has 54 members. The best simple model is the member with the smallest training AIC. The validation sample is not in the sort.
+
+```{r simple-grid}
+continuous_candidates <- c("age", "balance", "campaign", "day", "previous", "pdays_c")
+categorical_candidates <- c(
+  "job", "marital", "education", "default", "housing", "loan",
+  "contact", "month", "poutcome"
+)
+
+simple_rows <- lapply(continuous_candidates, function(continuous_name) {
+  lapply(categorical_candidates, function(categorical_name) {
+    formula_simple <- reformulate(
+      c(continuous_name, categorical_name),
+      response = "subscribe"
+    )
+    warned <- character()
+    fit <- withCallingHandlers(
+      glm(formula_simple, data = train, family = binomial),
+      warning = function(condition) {
+        warned <<- c(warned, conditionMessage(condition))
+        invokeRestart("muffleWarning")
+      }
+    )
+    tibble(
+      continuous = continuous_name,
+      categorical = categorical_name,
+      parameters = fit$rank,
+      AIC = AIC(fit),
+      boundary_warning = any(grepl("numerically 0 or 1", warned))
+    )
+  })
+})
+
+simple_grid <- bind_rows(simple_rows) %>% arrange(AIC, parameters)
+kable(simple_grid, digits = 1)
+```
+
+Four fits that pair `previous` with `education`, `default`, `housing`, or `loan` warn that a fitted probability is numerically 0 or 1. Those four are not the minimum-AIC model. The warning is the training tail of `previous`, which reaches `r max(train$previous)`.
+
+```{r simple-model}
+best_simple_spec <- simple_grid %>% slice(1)
+stopifnot(
+  best_simple_spec$continuous == "campaign",
+  best_simple_spec$categorical == "poutcome"
+)
+simple <- glm(
+  subscribe ~ campaign + poutcome,
+  data = train,
+  family = binomial
+)
+stopifnot(
+  simple$converged,
+  all(c("campaign", "poutcomesuccess") %in% names(coef(simple)))
+)
+summary(simple)
+simple_or <- wald_or(simple) %>% filter(term != "(Intercept)")
+kable(simple_or, digits = 4)
+```
+
+The best simple model is `subscribe ~ `r paste(attr(terms(simple), "term.labels"), collapse = " + ")``.
+
+`campaign` counts contacts during the current campaign, including the contact in the row, and the count rises when earlier contacts did not end in a subscription. In this simple model each additional campaign contact multiplies the odds of subscription by `r round(exp(coef(simple)[["campaign"]]), 3)` (Wald interval `r round(exp(confint.default(simple)["campaign", 1]), 3)` to `r round(exp(confint.default(simple)["campaign", 2]), 3)`). One fewer campaign contact multiplies the odds of subscription by `r round(exp(-coef(simple)[["campaign"]]), 3)`. That coefficient describes the repeated-contact process. It is not a contrast between clients the bank has not yet called.
+
+A previous outcome of success, compared with `unknown` and with `campaign` held fixed, multiplies the odds of subscription by `r round(exp(coef(simple)[["poutcomesuccess"]]), 2)` (Wald interval `r round(exp(confint.default(simple)["poutcomesuccess", 1]), 2)` to `r round(exp(confint.default(simple)["poutcomesuccess", 2]), 2)`). This simple-model odds ratio is unadjusted for month, channel, job, balance, and the other terms that enter the parsimonious model.
+
+## Most parsimonious model
+
+The parsimonious model is a lasso, which is `glmnet` with \(\alpha = 1\). The penalty is chosen by 10-fold cross-validation of binomial deviance on the training sample. The seed is 6372 and it applies only to the fold assignment. `lambda.min` minimizes that cross-validated deviance. `lambda.1se` is the largest penalty whose cross-validated deviance is within one standard error of that minimum. The refit uses `lambda.1se`. `glmnet` standardizes the columns before it penalizes them. `coef()` returns the penalized log-odds coefficients on the original scale of the columns. Those coefficients are not maximum likelihood estimates, and the fit does not supply Wald tests.
+
+A level the penalty sets to zero is pooled with the reference level in the refit. The centered linear age term is put back if the penalty keeps the square and drops the linear term. A square alone would force the minimum of the curve to the training mean age. The refit is an ordinary logistic regression on the retained columns. `summary()` reports that refit. Its intervals do not include the variability of the penalty search. The lecture's name for that second look, on the same rows, is an optimistic refit.
+
+```{r parsimonious, fig.width=8, fig.height=4.5}
+x_full <- model.matrix(formula(full), data = train)[, -1, drop = FALSE]
+y_train <- as.integer(train$subscribe == "yes")
+set.seed(6372)
+cv_lasso <- cv.glmnet(
+  x_full,
+  y_train,
+  family = "binomial",
+  alpha = 1,
+  nfolds = 10,
+  type.measure = "deviance"
+)
+plot(cv_lasso)
+
+penalized_table <- function(s) {
+  beta <- as.matrix(coef(cv_lasso, s = s))
+  tibble(
+    term = rownames(beta),
+    penalized_log_odds = beta[, 1]
+  ) %>%
+    filter(term != "(Intercept)", penalized_log_odds != 0) %>%
+    mutate(penalty = s)
+}
+
+lasso_kept <- bind_rows(
+  penalized_table("lambda.min"),
+  penalized_table("lambda.1se")
+)
+kable(
+  lasso_kept %>% filter(penalty == "lambda.1se") %>% select(-penalty),
+  digits = 4
+)
+
+kept_cols <- lasso_kept$term[lasso_kept$penalty == "lambda.1se"]
+if ("I(age_c^2)" %in% kept_cols && !"age_c" %in% kept_cols) {
+  kept_cols <- c("age_c", kept_cols)
+}
+kept_cols <- intersect(c("age_c", colnames(x_full)), unique(kept_cols))
+pretty_names <- kept_cols
+pretty_names[pretty_names == "I(age_c^2)"] <- "age_c2"
+pretty_names <- make.names(pretty_names, unique = TRUE)
+
+pen_data <- as.data.frame(x_full[, kept_cols, drop = FALSE])
+names(pen_data) <- pretty_names
+pen_data$subscribe <- train$subscribe
+parsimonious_formula <- reformulate(pretty_names, response = "subscribe")
+parsimonious <- do.call(
+  "glm",
+  list(
+    formula = parsimonious_formula,
+    data = quote(pen_data),
+    family = quote(binomial)
+  )
+)
+stopifnot(
+  parsimonious$converged,
+  all(c("age_c", "age_c2", "balance", "housingyes", "campaign", "poutcomesuccess") %in% names(coef(parsimonious)))
+)
+
+dropped_cols <- setdiff(colnames(x_full), kept_cols)
+tibble(
+  role = c("retained columns", "pooled with the reference or removed"),
+  terms = c(paste(kept_cols, collapse = ", "), paste(dropped_cols, collapse = ", "))
+) %>%
+  kable()
+
+predict_parsimonious <- function(df, ...) {
+  mm <- model.matrix(delete.response(terms(full)), data = df)
+  use <- as.data.frame(mm[, kept_cols, drop = FALSE])
+  names(use) <- pretty_names
+  predict(parsimonious, newdata = use, ...)
+}
+
+poutcome_kept <- sub("^poutcome", "", kept_cols[startsWith(kept_cols, "poutcome")])
+poutcome_pooled <- setdiff(levels(train$poutcome)[-1], poutcome_kept)
+success_versus <- paste(
+  c(levels(train$poutcome)[1], poutcome_pooled),
+  collapse = " and "
+)
+age_square_name <- "age_c2"
+```
+
+`lambda.min` is `r signif(cv_lasso$lambda.min, 3)`. `lambda.1se` is `r signif(cv_lasso$lambda.1se, 3)`. The refit retains `r length(kept_cols)` columns besides the intercept and pools or removes `r length(dropped_cols)`.
+
+```{r parsimonious-coefficients}
+summary(parsimonious)
+parsimonious_or <- wald_or(parsimonious) %>% filter(term != "(Intercept)")
+kable(parsimonious_or, digits = 4)
+```
+
+
+## AIC and likelihood-ratio comparisons
+
+Training AIC still compares the intercept-only model, the best simple model, the lasso refit, and the full additive model. The penalty was not chosen to minimize that AIC. The likelihood-ratio row below compares the full model with the refit. It is the training-sample test of the columns the refit omits. The simple model is not a restriction of the refit, because the refit pools some levels the simple model estimates separately.
+
+```{r compare}
+null_model <- glm(subscribe ~ 1, data = train, family = binomial)
+
+comparison <- bind_rows(
+  fit_scores("Intercept only", null_model),
+  fit_scores("Best simple", simple),
+  fit_scores("Parsimonious refit", parsimonious),
+  fit_scores("Full additive", full)
+) %>%
+  mutate(delta_AIC_from_full = AIC - AIC(full))
+
+kable(comparison, digits = 1)
+
+refit_df <- full$rank - parsimonious$rank
+refit_lrt <- deviance(parsimonious) - deviance(full)
+refit_p <- pchisq(refit_lrt, refit_df, lower.tail = FALSE)
+simple_lrt <- anova(null_model, simple, test = "Chisq")
+
+tibble(
+  comparison = c(
+    "Best simple versus intercept only",
+    "Full additive versus parsimonious refit"
+  ),
+  df = c(simple_lrt$Df[2], refit_df),
+  deviance_difference = c(simple_lrt$Deviance[2], refit_lrt),
+  p_value = format.pval(
+    c(simple_lrt[["Pr(>Chi)"]][2], refit_p),
+    digits = 3,
+    eps = 0.0001
+  )
+) %>%
+  kable(digits = 2)
+```
+
+The full additive model has the smallest training AIC. The refit is higher by `r round(AIC(parsimonious) - AIC(full), 1)` AIC units, on `r full$rank - parsimonious$rank` fewer parameters. That gap is the training likelihood the penalty gave up. The best simple model remains the one-continuous-plus-one-categorical baseline.
+
+
+On the training sample, one minus the ratio of residual deviance to null deviance is `r round(1 - deviance(parsimonious) / deviance(null_model), 3)` for the parsimonious model. Most of the Bernoulli deviance remains.
+
+The quoted contrasts below are partial log-odds from the parsimonious refit. The full model is the AIC comparison, and its summary retains the coefficients with a Wald p-value above 0.05. The simple model is the one-continuous-plus-one-categorical baseline.
+
+## Collinearity
+
+Generalized variance-inflation factors below are from the training fit. The column `GVIF^(1/(2 Df))` is the one to compare across terms with different degrees of freedom. Values near 1 say the term is not a near-copy of the other terms.
+
+```{r vif}
+vif_table <- function(fit, model_name) {
+  out <- as.data.frame(vif(fit))
+  out$term <- rownames(out)
+  out$model <- model_name
+  out
+}
+
+bind_rows(
+  vif_table(full, "Full additive"),
+  vif_table(parsimonious, "Parsimonious")
+) %>%
+  select(model, term, GVIF, Df, `GVIF^(1/(2*Df))`) %>%
+  kable(digits = 2)
+```
+
+## Quoted contrasts
+
+The profile intervals below come from `confint()` on the parsimonious fit. The balance interval is scaled to a contrast of 1,000 euros because a contrast of 1 euro is not a meaningful difference in average yearly balance. The odds ratio for a 1,000 euro contrast is \(\exp(1000 \hat\beta)\), and the profile bounds are scaled the same way. The probability contrasts use one stated covariate pattern: the training median of each numeric term in the parsimonious model, and the modal training level of each factor term. `housing` has reference level `no` and modal level `yes`, so the reference pattern uses `yes`.
+
+```{r contrasts}
+profile_ci <- confint(
+  parsimonious,
+  parm = c("balance", "campaign", "housingyes", "poutcomesuccess", "age_c"),
+  level = 0.95
+)
+
+profile_or <- function(term, scale = 1) {
+  est <- unname(coef(parsimonious)[[term]] * scale)
+  bounds <- unname(profile_ci[term, ] * scale)
+  c(estimate = exp(est), low = exp(bounds[1]), high = exp(bounds[2]))
+}
+
+balance_1000 <- profile_or("balance", scale = 1000)
+campaign_or <- profile_or("campaign")
+housing_or <- profile_or("housingyes")
+success_or <- profile_or("poutcomesuccess")
+age_or_at_mean <- profile_or("age_c")
+age_b1 <- coef(parsimonious)[["age_c"]]
+age_b2 <- coef(parsimonious)[[age_square_name]]
+age_vertex_adj <- unname(age_center - age_b1 / (2 * age_b2))
+
+modal_level <- function(x) names(which.max(table(x)))
+reference_client <- tibble(
+  age = median(train$age),
+  age_c = median(train$age) - age_center,
+  job = factor(modal_level(train$job), levels = levels(train$job)),
+  marital = factor(modal_level(train$marital), levels = levels(train$marital)),
+  education = factor(modal_level(train$education), levels = levels(train$education)),
+  default = factor(modal_level(train$default), levels = levels(train$default)),
+  balance = median(train$balance),
+  housing = factor(modal_level(train$housing), levels = levels(train$housing)),
+  loan = factor(modal_level(train$loan), levels = levels(train$loan)),
+  contact = factor(modal_level(train$contact), levels = levels(train$contact)),
+  day = median(train$day),
+  day_bin = factor(modal_level(train$day_bin), levels = levels(train$day_bin)),
+  month = factor(modal_level(train$month), levels = levels(train$month)),
+  campaign = median(train$campaign),
+  previous = median(train$previous),
+  pdays_c = 0,
+  poutcome = factor(modal_level(train$poutcome), levels = levels(train$poutcome))
+)
+
+shift_prob <- function(column, value) {
+  row <- reference_client
+  row[[column]] <- value
+  unname(predict_parsimonious(row, type = "response"))
+}
+
+p_reference <- unname(predict_parsimonious(reference_client, type = "response"))
+p_balance <- shift_prob("balance", reference_client$balance + 1000)
+p_success <- shift_prob(
+  "poutcome",
+  factor("success", levels = levels(train$poutcome))
+)
+p_housing_no <- shift_prob(
+  "housing",
+  factor("no", levels = levels(train$housing))
+)
+
+train_up <- train
+train_up$balance <- train_up$balance + 1000
+ame_balance_1000 <- mean(
+  predict_parsimonious(train_up, type = "response") -
+    predict_parsimonious(train, type = "response")
+)
+
+kable(
+  tibble(
+    pattern = c(
+      "Reference client",
+      "Reference client, balance plus 1,000 euros",
+      "Reference client, previous outcome success",
+      "Reference client, housing loan no"
+    ),
+    fitted_probability = c(p_reference, p_balance, p_success, p_housing_no)
+  ),
+  digits = 4
+)
+
+age_slope_row <- function(years) {
+  d <- years - age_center
+  term_names <- c("age_c", age_square_name)
+  L <- c(1, 2 * d)
+  est <- sum(L * coef(parsimonious)[term_names])
+  V <- vcov(parsimonious)[term_names, term_names]
+  se <- sqrt(as.numeric(t(L) %*% V %*% L))
+  tibble(
+    age = years,
+    log_odds_slope = est,
+    odds_ratio_per_year = exp(est),
+    ci_low = exp(est - qnorm(0.975) * se),
+    ci_high = exp(est + qnorm(0.975) * se),
+    fitted_probability = shift_prob("age_c", years - age_center)
+  )
+}
+
+age_slopes <- bind_rows(lapply(
+  c(30, age_center, age_vertex_adj, 60),
+  age_slope_row
+))
+kable(age_slopes, digits = 3)
+```
+
+The reference client is a married blue-collar contact with secondary education, a housing loan, no personal loan, a cellular contact, a May contact, no recorded previous outcome, median training balance, median training campaign count, and median training value of `previous`. The fitted probability of subscription at that pattern is `r round(p_reference, 4)`. The reference age is the training median, `r round(median(train$age), 1)` years. The age coefficients are centered at the training mean, `r round(age_center, 2)` years.
+
+### Age
+
+The lasso kept the square of centered age and set the linear age coefficient to zero. The refit puts the linear term back, so the minimum is estimated rather than forced to the training mean. The adjusted curve reaches a minimum at age `r round(age_vertex_adj, 1)`. At the training mean age, one additional year multiplies the odds of subscription by `r round(age_or_at_mean["estimate"], 3)` (95% profile confidence interval `r round(age_or_at_mean["low"], 3)` to `r round(age_or_at_mean["high"], 3)`). One year less at that age multiplies the odds of subscription by `r round(1 / age_or_at_mean["estimate"], 3)` (95% profile confidence interval `r round(1 / age_or_at_mean["high"], 3)` to `r round(1 / age_or_at_mean["low"], 3)`).
+
+The odds ratio printed for `I(age_c^2)` in the coefficient table is the multiplier for a one-unit change in centered age squared. It is not an odds ratio per year of age. The table above reports the per-year odds ratio at age 30, at the training mean, at the adjusted minimum, and at age 60. Those intervals are Wald intervals. The fitted probabilities hold the other covariates at the reference client. The slope is negative before the minimum and positive after it.
+
+### Balance
+
+Each additional 1,000 euros of average yearly balance multiplies the odds of subscription by `r round(balance_1000["estimate"], 3)` (95% profile confidence interval `r round(balance_1000["low"], 3)` to `r round(balance_1000["high"], 3)`). Each 1,000 euros less of average yearly balance multiplies the odds of subscription by `r round(1 / balance_1000["estimate"], 3)` (95% profile confidence interval `r round(1 / balance_1000["high"], 3)` to `r round(1 / balance_1000["low"], 3)`).
+
+The interval excludes 1. At the reference client, the same 1,000 euro contrast moves the fitted probability from `r round(p_reference, 4)` to `r round(p_balance, 4)`, a difference of `r round(p_balance - p_reference, 4)`. Averaged over the training contacts, adding 1,000 euros to each recorded balance changes the fitted probability by `r round(ame_balance_1000, 4)`. Statistical significance at this training size (`n = `r nrow(train)``) and a change of about one tenth of one percentage point are different statements. Balance stays in the parsimonious model because AIC keeps a term with a small training-likelihood gain. The change in fitted probability is small beside the subscription proportion of `r round(mean(train$subscribe == "yes"), 3)`.
+
+```{r balance-effect, fig.width=8, fig.height=4.5}
+balance_grid <- tibble(
+  balance = seq(balance_window[1], balance_window[2], length.out = 120)
+)
+balance_new <- reference_client[rep(1, nrow(balance_grid)), ]
+balance_new$balance <- balance_grid$balance
+link_fit <- predict_parsimonious(balance_new, type = "link", se.fit = TRUE)
+balance_grid <- balance_grid %>%
+  mutate(
+    fit = link_fit$fit,
+    se = link_fit$se.fit,
+    probability = plogis(fit),
+    low = plogis(fit - qnorm(0.975) * se),
+    high = plogis(fit + qnorm(0.975) * se)
+  )
+
+ggplot(balance_grid, aes(balance, probability)) +
+  geom_ribbon(aes(ymin = low, ymax = high), fill = "#D9E2E8", color = NA) +
+  geom_line(color = "#298C81", linewidth = 1) +
+  geom_vline(xintercept = reference_client$balance, linetype = "dashed", color = "#64748B") +
+  scale_x_continuous(labels = scales::comma) +
+  scale_y_continuous(labels = scales::percent) +
+  labs(
+    title = "Fitted subscription probability against balance",
+    subtitle = "Other covariates fixed at the reference client. Band is a pointwise Wald interval.",
+    x = "Average yearly balance (euros)",
+    y = "Fitted probability of subscription"
+  ) +
+  theme_bank()
+```
+
+### Previous campaign outcome
+
+A previous campaign outcome of success, compared with `r success_versus`, multiplies the odds of subscription by `r round(success_or["estimate"], 2)` (95% profile confidence interval `r round(success_or["low"], 2)` to `r round(success_or["high"], 2)`). The comparison holds the other terms in the refit fixed. A level the penalty set to zero shares the reference, so that contrast is not a contrast against `unknown` alone when `failure` was pooled with it.
+
+At the reference client the fitted probability is `r round(p_reference, 4)` when the previous outcome is `unknown` and `r round(p_success, 4)` when the previous outcome is `success`. The difference in fitted probabilities is `r round(p_success - p_reference, 3)`. The interval for the odds ratio excludes 1, and the change in fitted probability is large relative to the training subscription proportion of `r round(mean(train$subscribe == "yes"), 3)`.
+
+The same success contrast in the best simple model is an odds ratio of `r round(exp(coef(simple)[["poutcomesuccess"]]), 2)`. That number holds only `campaign` fixed. The parsimonious-model odds ratio is the adjusted contrast.
+
+The level that carries the association is `success`. `failure` is in the contrast above only when the penalty left its coefficient nonzero.
+
+```{r poutcome-effect, fig.width=8, fig.height=4.5}
+poutcome_grid <- tibble(
+  poutcome = factor(levels(train$poutcome), levels = levels(train$poutcome))
+)
+poutcome_new <- reference_client[rep(1, nrow(poutcome_grid)), ]
+poutcome_new$poutcome <- poutcome_grid$poutcome
+poutcome_link <- predict_parsimonious(poutcome_new, type = "link", se.fit = TRUE)
+poutcome_grid <- poutcome_grid %>%
+  mutate(
+    probability = plogis(poutcome_link$fit),
+    low = plogis(poutcome_link$fit - qnorm(0.975) * poutcome_link$se.fit),
+    high = plogis(poutcome_link$fit + qnorm(0.975) * poutcome_link$se.fit)
+  )
+
+ggplot(poutcome_grid, aes(poutcome, probability)) +
+  geom_errorbar(aes(ymin = low, ymax = high), width = 0.15, color = "#253746") +
+  geom_point(size = 3, color = "#298C81") +
+  scale_y_continuous(labels = scales::percent) +
+  labs(
+    title = "Fitted subscription probability by previous outcome",
+    subtitle = "Other covariates fixed at the reference client. Intervals are pointwise Wald intervals.",
+    x = "Previous campaign outcome",
+    y = "Fitted probability of subscription"
+  ) +
+  theme_bank()
+```
+
+### Housing loan
+
+A housing loan, compared with no housing loan, multiplies the odds of subscription by `r round(housing_or["estimate"], 3)` (95% profile confidence interval `r round(housing_or["low"], 3)` to `r round(housing_or["high"], 3)`). Clients without a housing loan have `r round(1 / housing_or["estimate"], 3)` times the odds of subscription of clients with a housing loan (95% profile confidence interval `r round(1 / housing_or["high"], 3)` to `r round(1 / housing_or["low"], 3)`).
+
+At the reference client, switching the housing loan from `yes` to `no` moves the fitted probability from `r round(p_reference, 4)` to `r round(p_housing_no, 4)`. The difference is `r round(p_housing_no - p_reference, 3)`. Housing status is known before the call. The interval excludes 1, and the change in fitted probability is several percentage points.
+
+### Campaign count, month, and channel
+
+Each additional contact in the current campaign multiplies the odds of subscription by `r round(campaign_or["estimate"], 3)` (95% profile confidence interval `r round(campaign_or["low"], 3)` to `r round(campaign_or["high"], 3)`), with the other parsimonious-model terms held fixed. One fewer contact multiplies the odds by `r round(1 / campaign_or["estimate"], 3)`. The interval excludes 1. The count includes contacts already made to a client who had not subscribed. The coefficient is a description of that process.
+
+```{r month-effects, fig.width=8, fig.height=5}
+month_crude <- train %>%
+  mutate(month_label = factor(as.character(month), levels = month_levels)) %>%
+  group_by(month_label) %>%
+  summarise(
+    n = n(),
+    subscriptions = sum(subscribe == "yes"),
+    proportion = subscriptions / n,
+    se = sqrt(proportion * (1 - proportion) / n),
+    .groups = "drop"
+  )
+
+month_or <- wald_or(parsimonious) %>%
+  filter(startsWith(term, "month")) %>%
+  transmute(
+    month_label = factor(sub("^month", "", term), levels = month_levels),
+    odds_ratio,
+    ci_low,
+    ci_high
+  ) %>%
+  bind_rows(tibble(
+    month_label = factor("may", levels = month_levels),
+    odds_ratio = 1,
+    ci_low = NA_real_,
+    ci_high = NA_real_
+  ))
+
+month_effects <- left_join(month_crude, month_or, by = "month_label")
+kable(month_effects, digits = 3)
+
+ggplot(month_effects, aes(month_label, odds_ratio)) +
+  geom_hline(yintercept = 1, color = "#64748B", linetype = "dashed") +
+  geom_errorbar(aes(ymin = ci_low, ymax = ci_high), width = 0.15, color = "#253746") +
+  geom_point(size = 2.5, color = "#298C81") +
+  labs(
+    title = "Adjusted odds ratio of subscription by month",
+    subtitle = "May is the reference. Intervals are Wald intervals from the parsimonious model.",
+    x = NULL,
+    y = "Odds ratio versus May"
+  ) +
+  theme_bank()
+```
+
+The month odds ratios are adjusted for the other terms in the parsimonious model, including `contact`. May is the reference and the month with the most training contacts (`n = `r month_effects$n[month_effects$month_label == "may"]``). The largest adjusted odds ratio is `r as.character(month_effects$month_label[which.max(month_effects$odds_ratio)])` (`r round(max(month_effects$odds_ratio), 2)`). The training count in that month is `r month_effects$n[which.max(month_effects$odds_ratio)]`. These contrasts are large on the odds scale. `bank-full.csv` does not record employment, prices, confidence, Euribor, or the employee count, so a month coefficient is not a pure season contrast.
+
+`contact = unknown`, compared with cellular, is a large negative coefficient in the parsimonious table. In the full extract that level is concentrated in May and June. The adjusted coefficient holds month fixed, so it is not only the May composition. It remains a recording category from the campaign file.
+
+## Tail of previous
+
+The parsimonious model retains `previous` along with `poutcome`. In the full model the `previous` coefficient moves when the training rows with `previous > 20` are set aside. Those rows are a sensitivity check, not a fourth model. The parsimonious equation is not refit.
+
+```{r previous-tail}
+train_trimmed <- train %>% filter(previous <= 20)
+full_trimmed <- glm(
+  subscribe ~ age_c + I(age_c^2) + job + marital + education + default +
+    balance + housing + loan + contact +
+    campaign + previous + pdays_c + poutcome +
+    month + day_bin,
+  data = train_trimmed,
+  family = binomial(link = "logit")
+)
+tibble(
+  fit = c("Full additive, all training rows", "Full additive, previous <= 20"),
+  n = c(nrow(train), nrow(train_trimmed)),
+  previous_log_odds = c(coef(full)[["previous"]], coef(full_trimmed)[["previous"]]),
+  previous_odds_ratio = exp(c(coef(full)[["previous"]], coef(full_trimmed)[["previous"]]))
+) %>%
+  kable(digits = 4)
+```
+
+The odds ratio per additional prior contact changes from `r round(exp(coef(full)[["previous"]]), 3)` on all `r nrow(train)` training rows to `r round(exp(coef(full_trimmed)[["previous"]]), 3)` after dropping `r nrow(train) - nrow(train_trimmed)` rows. The term is sensitive to that tail. The parsimonious model still contains `previous` and `poutcome`.
+
+## What is reserved for Objective 2
+
+The validation sample remains unused for selection and for scoring. Objective 2 compares classifiers on that sample, against the parsimonious equation as the interpretive baseline. Interactions and any use of `duration` belong in that comparison. The quadratic in age is already in the objective 1 equation. A macroeconomic principal component requires `bank-additional-full.csv`, which is a different extract and is not the sample these coefficients describe.

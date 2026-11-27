@@ -1,0 +1,910 @@
+---
+title: "Objective 1: Interpretation"
+subtitle: "MSDS 6372: Jacob Turner"
+author: "Aaron Powell"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    toc_depth: 2
+    code_folding: hide
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE)
+options(scipen = 999)
+```
+
+This file is the Objective 1 equation for the presentation. The baseline model has one continuous predictor and one categorical predictor. The interpretation model is the additive logistic regression on the pre-call record. Both fits use the training contacts only. `logistic_exploration.Rmd` keeps the longer coding search.
+
+```{r packages}
+library(tidyverse)
+library(knitr)
+library(car)
+library(ResourceSelection)
+
+library(patchwork)
+source("project_theme.r")
+
+link_band <- function(newdata) {
+  fit <- predict(interpret, newdata = newdata, type = "link", se.fit = TRUE)
+  tibble(
+    probability = as.numeric(plogis(fit$fit)),
+    low = as.numeric(plogis(fit$fit - qnorm(0.975) * fit$se.fit)),
+    high = as.numeric(plogis(fit$fit + qnorm(0.975) * fit$se.fit))
+  )
+}
+
+factor_probability <- function(column, level_values) {
+  grid <- tibble(level = factor(level_values, levels = level_values))
+  rows <- reference_client[rep(1, nrow(grid)), ]
+  rows[[column]] <- factor(as.character(grid$level), levels = levels(train[[column]]))
+  bind_cols(grid, link_band(rows))
+}
+
+probability_plot <- function(data, title, x_label, angle = 0) {
+  ggplot(data, aes(level, probability)) +
+    geom_errorbar(aes(ymin = low, ymax = high), width = 0.15, color = "#253746") +
+    geom_point(size = 3, color = "#298C81") +
+    scale_y_continuous(labels = scales::percent) +
+    labs(
+      title = title,
+      subtitle = "Other covariates fixed at the reference client. Intervals are pointwise Wald intervals.",
+      x = x_label,
+      y = "Fitted probability of subscription"
+    ) +
+    theme_bank() +
+    theme(
+      axis.text.x = element_text(
+        angle = angle,
+        hjust = if (angle > 0) 1 else 0.5,
+        color = "#64748B"
+      )
+    )
+}
+
+
+mode_level <- function(x) names(which.max(table(x)))
+
+wald_or <- function(fit) {
+  est <- coef(fit)
+  se <- sqrt(diag(vcov(fit)))
+  tibble(
+    term = names(est),
+    odds_ratio = exp(est),
+    ci_low = exp(est - qnorm(0.975) * se),
+    ci_high = exp(est + qnorm(0.975) * se)
+  )
+}
+
+fit_scores <- function(name, fit) {
+  tibble(
+    model = name,
+    parameters = fit$rank,
+    AIC = AIC(fit),
+    residual_deviance = deviance(fit)
+  )
+}
+
+num <- function(x, digits = 3) formatC(as.numeric(x), format = "f", digits = digits)
+```
+
+## Sample
+
+The sample unit is a telephone contact in `bank-full.csv`. The event is subscription to a term deposit. The factor `subscribe` has levels `no` and `yes`, in that order, so the binomial model is the probability of subscription.
+
+The validation sample is every row of `bank.csv`. Each of those rows is also a row of `bank-full.csv`. The training sample is the complement. Estimation, AIC, and the contrasts below use the training sample. The validation sample stays out of those steps.
+
+`duration` stays out of both linear predictors. Call duration is known when the call ends.
+
+```{r split}
+bank <- read.csv("../Data/bank-full.csv", sep = ";")
+stopifnot(sum(is.na(bank)) == 0, sum(duplicated(bank)) == 0)
+bank <- bank %>%
+  mutate(subscribe = factor(ifelse(y == "yes", "yes", "no"), levels = c("no", "yes")))
+
+valid_raw <- read.csv("../Data/bank.csv", sep = ";")
+raw_names <- names(valid_raw)
+stopifnot(
+  setequal(raw_names, setdiff(names(bank), "subscribe")),
+  nrow(anti_join(valid_raw, bank[raw_names], by = raw_names)) == 0
+)
+
+valid <- valid_raw %>%
+  mutate(subscribe = factor(ifelse(y == "yes", "yes", "no"), levels = c("no", "yes")))
+train <- anti_join(bank, valid_raw, by = raw_names)
+stopifnot(
+  nrow(train) + nrow(valid) == nrow(bank),
+  nrow(semi_join(train, valid_raw, by = raw_names)) == 0
+)
+
+p_train <- mean(train$subscribe == "yes")
+p_valid <- mean(valid$subscribe == "yes")
+se_diff <- sqrt(
+  p_train * (1 - p_train) / nrow(train) +
+    p_valid * (1 - p_valid) / nrow(valid)
+)
+
+split_summary <- tibble(
+  sample = c("Training complement", "Validation, bank.csv"),
+  n = c(nrow(train), nrow(valid)),
+  subscriptions = c(sum(train$subscribe == "yes"), sum(valid$subscribe == "yes")),
+  proportion = c(p_train, p_valid)
+) %>%
+  mutate(se = sqrt(proportion * (1 - proportion) / n))
+kable(split_summary, digits = 4)
+```
+
+The training subscription proportion is `r round(p_train, 4)` (SE `r round(split_summary$se[1], 4)`, \(n = `r nrow(train)`\)). The validation subscription proportion is `r round(p_valid, 4)` (SE `r round(split_summary$se[2], 4)`, \(n = `r nrow(valid)`\)). The difference in proportions is `r round(p_train - p_valid, 4)` (SE `r num(se_diff, 4)`).
+
+## Coding
+
+`pdays == -1` matches `previous == 0` and is the code for no prior contact. `pdays_c` equals 0 on those rows. On the other rows, `pdays_c` equals `pdays` minus the training median of the positive values. The interpretation equation omits `pdays_c`, credit default, and day of month. The baseline search below still includes those three as candidates. `age_c` equals age minus the training mean age. Housing and personal loan use reference level `no`. Previous outcome uses reference level `unknown`. Job, marital status, education, contact channel, and month use the modal training level.
+
+```{r code-predictors}
+pdays_center <- median(train$pdays[train$pdays != -1])
+age_center <- mean(train$age)
+month_levels <- c(
+  "jan", "feb", "mar", "apr", "may", "jun",
+  "jul", "aug", "sep", "oct", "nov", "dec"
+)
+refs <- list(
+  job = mode_level(train$job),
+  marital = mode_level(train$marital),
+  education = mode_level(train$education),
+  contact = mode_level(train$contact),
+  month = mode_level(train$month)
+)
+
+train <- train %>%
+  mutate(
+    job = relevel(factor(job), ref = refs$job),
+    marital = relevel(factor(marital), ref = refs$marital),
+    education = relevel(factor(education), ref = refs$education),
+    default = relevel(factor(default), ref = "no"),
+    housing = relevel(factor(housing), ref = "no"),
+    loan = relevel(factor(loan), ref = "no"),
+    contact = relevel(factor(contact), ref = refs$contact),
+    month = relevel(factor(month, levels = month_levels), ref = refs$month),
+    poutcome = relevel(factor(poutcome), ref = "unknown"),
+    pdays_c = ifelse(pdays == -1, 0, pdays - pdays_center),
+    age_c = age - age_center
+  )
+
+stopifnot(
+  sum(train$pdays == -1) == sum(train$previous == 0),
+  sum(train$housing == "unknown") == 0,
+  sum(train$loan == "unknown") == 0
+)
+```
+
+The training median of positive `pdays` is `r pdays_center` days. The training mean age is `r round(age_center, 2)` years. The modal references are job `r refs$job`, marital status `r refs$marital`, education `r refs$education`, contact `r refs$contact`, and month `r refs$month`. This extract has no `unknown` level of housing or personal loan. The 990 rows in which both fields are unknown belong to `bank-additional-full.csv`, which is a different extract.
+
+## Baseline model
+
+The baseline class contains one continuous predictor and one categorical predictor. The continuous candidates are `age`, `balance`, `campaign`, `day`, `previous`, and `pdays_c`. The categorical candidates are `job`, `marital`, `education`, `default`, `housing`, `loan`, `contact`, `month`, and `poutcome`. The class has 54 members. Training AIC selects the member. The table shows the five smallest AIC values.
+
+```{r baseline-search}
+continuous_candidates <- c("age", "balance", "campaign", "day", "previous", "pdays_c")
+categorical_candidates <- c(
+  "job", "marital", "education", "default", "housing", "loan",
+  "contact", "month", "poutcome"
+)
+
+simple_rows <- lapply(continuous_candidates, function(continuous_name) {
+  lapply(categorical_candidates, function(categorical_name) {
+    warned <- character()
+    fit <- withCallingHandlers(
+      glm(
+        as.formula(paste("subscribe ~", continuous_name, "+", categorical_name)),
+        data = train,
+        family = binomial(link = "logit")
+      ),
+      warning = function(condition) {
+        warned <<- c(warned, conditionMessage(condition))
+        invokeRestart("muffleWarning")
+      }
+    )
+    tibble(
+      formula = paste("subscribe ~", continuous_name, "+", categorical_name),
+      parameters = fit$rank,
+      AIC = AIC(fit),
+      boundary_warning = any(grepl("numerically 0 or 1", warned))
+    )
+  })
+})
+
+simple_grid <- bind_rows(simple_rows) %>% arrange(AIC, parameters)
+kable(slice_head(simple_grid, n = 5), digits = 1)
+
+stopifnot(simple_grid$formula[1] == "subscribe ~ campaign + poutcome")
+```
+
+`r if (sum(simple_grid$boundary_warning) == 1) "One fit" else paste(sum(simple_grid$boundary_warning), "fits")` in the search `r if (sum(simple_grid$boundary_warning) == 1) "reaches" else "reach"` a fitted probability numerically equal to 0 or 1. The training maximum of `previous` is `r max(train$previous)`. The AIC minimum is `campaign + poutcome`.
+
+```{r baseline-summary}
+baseline <- glm(
+  subscribe ~ campaign + poutcome,
+  data = train,
+  family = binomial(link = "logit")
+)
+stopifnot(baseline$converged)
+summary(baseline)
+```
+
+The baseline equation is `subscribe ~ campaign + poutcome`.
+
+`campaign` counts contacts in the current campaign, including the contact on the row. The count is larger when earlier contacts ended without a subscription. The coefficient describes that repeated-contact process.
+
+```{r baseline-intervals}
+baseline_ci <- confint(baseline, parm = c("campaign", "poutcomesuccess"), level = 0.95)
+baseline_or <- function(term) {
+  c(
+    estimate = exp(coef(baseline)[[term]]),
+    low = exp(baseline_ci[term, 1]),
+    high = exp(baseline_ci[term, 2])
+  )
+}
+base_campaign <- baseline_or("campaign")
+base_success <- baseline_or("poutcomesuccess")
+```
+
+Each additional campaign contact multiplies the odds of subscription by `r num(base_campaign["estimate"], 3)` (95% profile confidence interval `r num(base_campaign["low"], 3)` to `r num(base_campaign["high"], 3)`), with previous outcome held fixed. One fewer campaign contact multiplies the odds of subscription by `r num(1 / base_campaign["estimate"], 3)` (95% profile confidence interval `r num(1 / base_campaign["high"], 3)` to `r num(1 / base_campaign["low"], 3)`).
+
+The odds of subscription when the previous outcome is success are `r round(base_success["estimate"], 2)` times the odds of subscription when the previous outcome is unknown (95% profile confidence interval `r round(base_success["low"], 2)` to `r round(base_success["high"], 2)`), with `campaign` held fixed. Objective 2 can place other classifiers beside this two-term equation.
+
+## Interpretation model
+
+The interpretation model keeps `campaign` and `poutcome` and adds the other pre-call terms that remain after `default`, day of month, and `pdays_c` are set aside. Age enters as a centered quadratic. `duration` stays out. This equation still estimates every level of job, month, and previous outcome. The lasso refit in `logistic_exploration.Rmd` had pooled some of those levels into the reference. The likelihood-ratio row tests the square against a linear age term inside this same additive model.
+
+```{r interpretation-fit}
+interpret <- glm(
+  subscribe ~ age_c + I(age_c^2) + job + marital + education +
+    balance + housing + loan + contact + month +
+    campaign + previous + poutcome,
+  data = train,
+  family = binomial(link = "logit")
+)
+interpret_age_linear <- glm(
+  subscribe ~ age_c + job + marital + education +
+    balance + housing + loan + contact + month +
+    campaign + previous + poutcome,
+  data = train,
+  family = binomial(link = "logit")
+)
+stopifnot(interpret$converged, interpret_age_linear$converged)
+
+age_lrt <- anova(interpret_age_linear, interpret, test = "Chisq")
+b1 <- unname(coef(interpret)[["age_c"]])
+b2 <- unname(coef(interpret)[["I(age_c^2)"]])
+age_vertex <- age_center - b1 / (2 * b2)
+
+kable(
+  tibble(
+    comparison = "Square of centered age versus linear age",
+    df = age_lrt$Df[2],
+    deviance_difference = age_lrt$Deviance[2],
+    aic_difference = AIC(interpret_age_linear) - AIC(interpret),
+    p_value = format.pval(age_lrt[["Pr(>Chi)"]][2], digits = 3, eps = 0.0001)
+  ),
+  digits = 1
+)
+
+summary(interpret)
+
+vif_out <- as.data.frame(vif(interpret))
+vif_out$term <- rownames(vif_out)
+kable(
+  vif_out %>% select(term, GVIF, Df, `GVIF^(1/(2*Df))`),
+  digits = 2
+)
+
+interpret_plus <- glm(
+  subscribe ~ age_c + I(age_c^2) + job + marital + education + default +
+    balance + housing + loan + contact + month +
+    campaign + previous + pdays_c + poutcome,
+  data = train,
+  family = binomial(link = "logit")
+)
+omit_lrt <- anova(interpret, interpret_plus, test = "Chisq")
+kable(
+  tibble(
+    comparison = "Interpretation equation plus default and pdays_c",
+    df = omit_lrt$Df[2],
+    deviance_difference = omit_lrt$Deviance[2],
+    aic_difference = AIC(interpret_plus) - AIC(interpret),
+    p_value = format.pval(omit_lrt[["Pr(>Chi)"]][2], digits = 3, eps = 0.0001)
+  ),
+  digits = 2
+)
+
+hosmer <- hoslem.test(interpret$y, fitted(interpret), g = 10)
+hosmer
+obs <- as.data.frame.matrix(hosmer$observed)
+expd <- as.data.frame.matrix(hosmer$expected)
+tibble(
+  group = rownames(obs),
+  n = obs$y0 + obs$y1,
+  observed_subscriptions = obs$y1,
+  expected_subscriptions = expd$yhat1
+) %>%
+  kable(digits = 1)
+```
+
+The square lowers training AIC by `r round(AIC(interpret_age_linear) - AIC(interpret), 1)`. The likelihood-ratio statistic is `r round(age_lrt$Deviance[2], 1)` on `r age_lrt$Df[2]` degree of freedom (\(p\) `r format.pval(age_lrt[["Pr(>Chi)"]][2], digits = 3, eps = 0.0001)`). The coefficient on the square is `r if (b2 > 0) "positive" else "negative"`, so the fitted log-odds reach `r if (b2 > 0) "a minimum" else "a maximum"` at age `r round(age_vertex, 1)`. One year of age does not have one odds ratio. The contrasts below state the odds at age 30 versus age 40 and at age 60 versus age 50.
+
+```{r scores}
+null_model <- glm(subscribe ~ 1, data = train, family = binomial(link = "logit"))
+kable(
+  bind_rows(
+    fit_scores("Intercept only", null_model),
+    fit_scores("Baseline", baseline),
+    fit_scores("Interpretation", interpret)
+  ) %>%
+    mutate(delta_AIC_from_interpretation = AIC - AIC(interpret)),
+  digits = 1
+)
+```
+
+The interpretation model has the smallest training AIC. The decrease from the baseline is `r round(AIC(baseline) - AIC(interpret), 1)` AIC units, on `r interpret$rank - baseline$rank` additional parameters. The baseline equation remains the two-term comparison for Objective 2.
+
+Putting `default` and `pdays_c` back into the interpretation equation lowers the residual deviance by `r round(omit_lrt$Deviance[2], 2)` on `r omit_lrt$Df[2]` degrees of freedom (p `r format.pval(omit_lrt[["Pr(>Chi)"]][2], digits = 3, eps = 0.0001)`) and raises AIC by `r round(AIC(interpret_plus) - AIC(interpret), 1)`.
+
+The column `GVIF^(1/(2*Df))` compares collinearity across terms with different degrees of freedom. The largest value in this fit is `r num(max(vif_out[["GVIF^(1/(2*Df))"]]), 2)`, on the centered age terms. The remaining terms sit near 1.
+
+The Hosmer-Lemeshow statistic compares the observed number of subscriptions with the sum of the fitted probabilities in ten groups of fitted probability. The statistic is `r num(unname(hosmer$statistic), 1)` on `r unname(hosmer$parameter)` degrees of freedom (p `r format.pval(hosmer$p.value, digits = 3, eps = 0.0001)`). In the lowest group the observed count is `r obs$y1[1]` and the fitted count is `r num(expd$yhat1[1], 1)`. In the highest group the observed count is `r obs$y1[nrow(obs)]` and the fitted count is `r num(expd$yhat1[nrow(expd)], 1)`. Groups 4 through 8 have fewer subscriptions than the fitted counts. The three lowest groups and the two highest groups have more. The odds ratios below remain partial associations on the logit scale. The decile counts are where this additive equation departs from the training subscriptions.
+
+## Contrasts
+
+The intervals for a single coefficient are profile intervals, from `exp(confint())`. The age intervals are Wald intervals for the log-odds difference between two stated ages, because that difference uses both age coefficients. Each odds ratio holds the other terms in the interpretation model fixed. The event is subscription.
+
+The fitted probabilities use one covariate pattern for every term other than the term in the sentence: the training median of each numeric term, and the modal training level of each factor. Housing in that pattern is `r mode_level(train$housing)`.
+
+```{r contrasts}
+profile_ci <- confint(
+  interpret,
+  parm = c("balance", "campaign", "housingyes", "poutcomesuccess"),
+  level = 0.95
+)
+
+profile_or <- function(term, scale = 1) {
+  est <- unname(coef(interpret)[[term]] * scale)
+  bounds <- unname(profile_ci[term, ] * scale)
+  c(estimate = exp(est), low = exp(bounds[1]), high = exp(bounds[2]))
+}
+
+balance_1000 <- profile_or("balance", scale = 1000)
+campaign_or <- profile_or("campaign")
+housing_or <- profile_or("housingyes")
+success_or <- profile_or("poutcomesuccess")
+
+age_or <- function(age_a, age_b) {
+  d1 <- age_a - age_b
+  d2 <- (age_a - age_center)^2 - (age_b - age_center)^2
+  term_names <- c("age_c", "I(age_c^2)")
+  L <- c(d1, d2)
+  est <- sum(L * coef(interpret)[term_names])
+  V <- vcov(interpret)[term_names, term_names]
+  se <- sqrt(as.numeric(t(L) %*% V %*% L))
+  c(
+    estimate = unname(exp(est)),
+    low = unname(exp(est - qnorm(0.975) * se)),
+    high = unname(exp(est + qnorm(0.975) * se))
+  )
+}
+age_30_vs_40 <- age_or(30, 40)
+age_60_vs_50 <- age_or(60, 50)
+
+reference_client <- tibble(
+  age_c = median(train$age) - age_center,
+  job = factor(mode_level(train$job), levels = levels(train$job)),
+  marital = factor(mode_level(train$marital), levels = levels(train$marital)),
+  education = factor(mode_level(train$education), levels = levels(train$education)),
+  balance = median(train$balance),
+  housing = factor(mode_level(train$housing), levels = levels(train$housing)),
+  loan = factor(mode_level(train$loan), levels = levels(train$loan)),
+  contact = factor(mode_level(train$contact), levels = levels(train$contact)),
+  month = factor(mode_level(train$month), levels = levels(train$month)),
+  campaign = median(train$campaign),
+  previous = median(train$previous),
+  poutcome = factor(mode_level(train$poutcome), levels = levels(train$poutcome))
+)
+
+fitted_p <- function(column, value) {
+  row <- reference_client
+  row[[column]] <- value
+  unname(predict(interpret, newdata = row, type = "response"))
+}
+p_at_age <- function(years) fitted_p("age_c", years - age_center)
+
+p_reference <- unname(predict(interpret, newdata = reference_client, type = "response"))
+p_balance <- fitted_p("balance", reference_client$balance + 1000)
+p_campaign <- fitted_p("campaign", reference_client$campaign + 1)
+p_success <- fitted_p(
+  "poutcome",
+  factor("success", levels = levels(train$poutcome))
+)
+p_housing_no <- fitted_p(
+  "housing",
+  factor("no", levels = levels(train$housing))
+)
+p30 <- p_at_age(30)
+p40 <- p_at_age(40)
+p50 <- p_at_age(50)
+p60 <- p_at_age(60)
+
+train_up <- train
+train_up$balance <- train_up$balance + 1000
+ame_balance_1000 <- mean(
+  predict(interpret, newdata = train_up, type = "response") -
+    predict(interpret, type = "response")
+)
+
+kable(
+  tibble(
+    contrast = c(
+      "Previous outcome success versus unknown",
+      "Housing loan yes versus no",
+      "Balance, plus 1,000 euros",
+      "Campaign, plus one contact",
+      "Age 30 versus age 40",
+      "Age 60 versus age 50"
+    ),
+    odds_ratio = c(
+      success_or["estimate"], housing_or["estimate"], balance_1000["estimate"],
+      campaign_or["estimate"], age_30_vs_40["estimate"], age_60_vs_50["estimate"]
+    ),
+    ci_low = c(
+      success_or["low"], housing_or["low"], balance_1000["low"],
+      campaign_or["low"], age_30_vs_40["low"], age_60_vs_50["low"]
+    ),
+    ci_high = c(
+      success_or["high"], housing_or["high"], balance_1000["high"],
+      campaign_or["high"], age_30_vs_40["high"], age_60_vs_50["high"]
+    )
+  ),
+  digits = 3
+)
+
+kable(
+  tibble(
+    pattern = c(
+      "Reference client",
+      "Reference client, balance plus 1,000 euros",
+      "Reference client, previous outcome success",
+      "Reference client, housing loan no",
+      "Reference client, personal loan yes"
+    ),
+    fitted_probability = c(
+      p_reference,
+      p_balance,
+      p_success,
+      p_housing_no,
+      fitted_p("loan", factor("yes", levels = levels(train$loan)))
+    )
+  ),
+  digits = 4
+)
+
+month_label <- c(
+  jan = "January", feb = "February", mar = "March", apr = "April",
+  may = "May", jun = "June", jul = "July", aug = "August",
+  sep = "September", oct = "October", nov = "November", dec = "December"
+)
+other_terms <- names(coef(interpret))
+other_terms <- other_terms[!other_terms %in% c(
+  "(Intercept)", "age_c", "I(age_c^2)", "balance", "housingyes",
+  "campaign", "previous", "poutcomesuccess"
+)]
+other_ci <- confint(interpret, parm = other_terms, level = 0.95)
+
+say_or <- function(term, group, reference, n_group) {
+  est <- unname(exp(coef(interpret)[[term]]))
+  bounds <- unname(exp(other_ci[term, ]))
+  digits_or <- if (est >= 3) 2 else 3
+  sent <- sprintf(
+    "The odds of subscription for %s are %s times the odds of subscription for %s (95%% profile confidence interval %s to %s), on %s training contacts.",
+    group,
+    num(est, digits_or),
+    reference,
+    num(bounds[1], digits_or),
+    num(bounds[2], digits_or),
+    format(n_group, big.mark = ",")
+  )
+  if (bounds[1] < 1 && bounds[2] > 1) {
+    sent <- paste0(sent, " The interval includes 1.")
+  }
+  if (est < 1) {
+    sent <- paste0(
+      sent,
+      sprintf(
+        " The odds of subscription for %s are %s times the odds of subscription for %s (95%% profile confidence interval %s to %s).",
+        reference,
+        num(1 / est, 2),
+        group,
+        num(1 / bounds[2], 2),
+        num(1 / bounds[1], 2)
+      )
+    )
+  }
+  sent
+}
+
+```
+
+The other terms are held fixed at one pattern: a `r as.character(reference_client$job)` contact, marital status `r as.character(reference_client$marital)`, education `r as.character(reference_client$education)`, housing `r as.character(reference_client$housing)`, personal loan `r as.character(reference_client$loan)`, channel `r as.character(reference_client$contact)`, month `r as.character(reference_client$month)`, and previous outcome `r as.character(reference_client$poutcome)`. Age in that pattern is `r round(median(train$age), 0)` years, except in the age sentences. Balance, campaign count, and `previous` are `r round(reference_client$balance, 0)`, `r reference_client$campaign`, and `r reference_client$previous`. The fitted probability of subscription at that pattern is `r num(p_reference, 3)`.
+
+### Age
+
+The odds of subscription at age 30 are `r num(age_30_vs_40["estimate"], 3)` times the odds of subscription at age 40 (95% Wald confidence interval `r num(age_30_vs_40["low"], 3)` to `r num(age_30_vs_40["high"], 3)`). The fitted probability of subscription is `r num(p30, 3)` at age 30 and `r num(p40, 3)` at age 40. The odds of subscription at age 60 are `r num(age_60_vs_50["estimate"], 3)` times the odds of subscription at age 50 (95% Wald confidence interval `r num(age_60_vs_50["low"], 3)` to `r num(age_60_vs_50["high"], 3)`). The fitted probability of subscription is `r num(p60, 3)` at age 60 and `r num(p50, 3)` at age 50.
+
+```{r age-effect, fig.width=8, fig.height=4.5}
+age_grid <- tibble(age = seq(18, max(train$age), by = 1))
+age_new <- reference_client[rep(1, nrow(age_grid)), ]
+age_new$age_c <- age_grid$age - age_center
+age_grid <- bind_cols(age_grid, link_band(age_new))
+
+ggplot(age_grid, aes(age, probability)) +
+  geom_ribbon(aes(ymin = low, ymax = high), fill = "#D9E2E8", color = NA) +
+  geom_line(color = "#298C81", linewidth = 1) +
+  geom_vline(xintercept = age_vertex, linetype = "dashed", color = "#64748B") +
+  scale_y_continuous(labels = scales::percent) +
+  labs(
+    title = "Fitted subscription probability against age",
+    subtitle = "Other covariates fixed at the reference client. Dashed line is the minimum of the fitted curve. Band is a pointwise Wald interval.",
+    x = "Age (years)",
+    y = "Fitted probability of subscription"
+  ) +
+  theme_bank()
+```
+
+### Balance
+
+Each additional 1,000 euros of average yearly balance multiplies the odds of subscription by `r num(balance_1000["estimate"], 3)` (95% profile confidence interval `r num(balance_1000["low"], 3)` to `r num(balance_1000["high"], 3)`). Each 1,000 euros less of average yearly balance multiplies the odds of subscription by `r num(1 / balance_1000["estimate"], 3)` (95% profile confidence interval `r num(1 / balance_1000["high"], 3)` to `r num(1 / balance_1000["low"], 3)`). The fitted probability of subscription moves from `r num(p_reference, 3)` to `r num(p_balance, 4)`. Averaged over the training contacts, the same 1,000 euro addition changes the fitted probability by `r num(ame_balance_1000, 4)`. The interval excludes 1. With \(n = `r nrow(train)`\), that interval and a change of `r num(ame_balance_1000, 4)` are different statements.
+
+```{r balance-effect, fig.width=8, fig.height=4.5}
+balance_window <- quantile(train$balance, c(0.01, 0.99))
+balance_grid <- tibble(
+  balance = seq(balance_window[1], balance_window[2], length.out = 120)
+)
+balance_new <- reference_client[rep(1, nrow(balance_grid)), ]
+balance_new$balance <- balance_grid$balance
+balance_grid <- bind_cols(balance_grid, link_band(balance_new))
+
+ggplot(balance_grid, aes(balance, probability)) +
+  geom_ribbon(aes(ymin = low, ymax = high), fill = "#D9E2E8", color = NA) +
+  geom_line(color = "#298C81", linewidth = 1) +
+  geom_vline(xintercept = reference_client$balance, linetype = "dashed", color = "#64748B") +
+  scale_x_continuous(labels = scales::comma) +
+  scale_y_continuous(labels = scales::percent) +
+  labs(
+    title = "Fitted subscription probability against balance",
+    subtitle = "Other covariates fixed at the reference client. Band is a pointwise Wald interval.",
+    x = "Average yearly balance (euros)",
+    y = "Fitted probability of subscription"
+  ) +
+  theme_bank()
+```
+
+### Previous campaign outcome
+
+The odds of subscription when the previous outcome is success are `r num(success_or["estimate"], 2)` times the odds of subscription when the previous outcome is unknown (95% profile confidence interval `r num(success_or["low"], 2)` to `r num(success_or["high"], 2)`). The fitted probability of subscription is `r num(p_success, 3)` for success and `r num(p_reference, 3)` for unknown. In the baseline model the same odds are `r num(base_success["estimate"], 2)` times as large, and that number holds only `campaign` fixed.
+
+```{r poutcome-sentences, results='asis'}
+for (term in c("poutcomefailure", "poutcomeother")) {
+  level <- sub("^poutcome", "", term)
+  cat(say_or(
+    term,
+    sprintf("clients whose previous outcome is %s", level),
+    "clients whose previous outcome is unknown",
+    sum(train$poutcome == level)
+  ), "\n\n")
+}
+```
+
+```{r poutcome-effect, fig.width=8, fig.height=4.5}
+poutcome_grid <- factor_probability("poutcome", levels(train$poutcome))
+probability_plot(
+  poutcome_grid,
+  "Fitted subscription probability by previous outcome",
+  "Previous campaign outcome"
+)
+```
+
+### Housing loan
+
+The odds of subscription for a client with a housing loan are `r num(housing_or["estimate"], 3)` times the odds of subscription for a client without a housing loan (95% profile confidence interval `r num(housing_or["low"], 3)` to `r num(housing_or["high"], 3)`). The odds of subscription for a client without a housing loan are `r num(1 / housing_or["estimate"], 2)` times the odds of subscription for a client with a housing loan (95% profile confidence interval `r num(1 / housing_or["high"], 2)` to `r num(1 / housing_or["low"], 2)`). The fitted probability of subscription is `r num(p_reference, 3)` with a housing loan and `r num(p_housing_no, 3)` without one. Housing status is known before the call.
+
+```{r housing-effect, fig.width=7, fig.height=4.5}
+housing_grid <- factor_probability("housing", c("no", "yes"))
+probability_plot(
+  housing_grid,
+  "Fitted subscription probability by housing loan",
+  "Housing loan"
+)
+```
+
+### Personal loan
+
+```{r loan-sentence, results='asis'}
+cat(say_or(
+  "loanyes",
+  "a client with a personal loan",
+  "a client without a personal loan",
+  sum(train$loan == "yes")
+), "\n\n")
+```
+
+```{r loan-effect, fig.width=7, fig.height=4.5}
+loan_grid <- factor_probability("loan", c("no", "yes"))
+probability_plot(
+  loan_grid,
+  "Fitted subscription probability by personal loan",
+  "Personal loan"
+)
+```
+
+### Campaign count
+
+Each additional campaign contact multiplies the odds of subscription by `r num(campaign_or["estimate"], 3)` (95% profile confidence interval `r num(campaign_or["low"], 3)` to `r num(campaign_or["high"], 3)`). One fewer campaign contact multiplies the odds of subscription by `r num(1 / campaign_or["estimate"], 3)` (95% profile confidence interval `r num(1 / campaign_or["high"], 3)` to `r num(1 / campaign_or["low"], 3)`). The fitted probability of subscription moves from `r num(p_reference, 3)` to `r num(p_campaign, 3)`. The count includes contacts already made.
+
+```{r campaign-effect, fig.width=8, fig.height=4.5}
+campaign_max <- max(10, ceiling(quantile(train$campaign, 0.99)))
+campaign_grid <- tibble(campaign = seq(1, campaign_max, by = 1))
+campaign_new <- reference_client[rep(1, nrow(campaign_grid)), ]
+campaign_new$campaign <- campaign_grid$campaign
+campaign_grid <- bind_cols(campaign_grid, link_band(campaign_new))
+
+ggplot(campaign_grid, aes(campaign, probability)) +
+  geom_ribbon(aes(ymin = low, ymax = high), fill = "#D9E2E8", color = NA) +
+  geom_line(color = "#298C81", linewidth = 1) +
+  geom_vline(xintercept = reference_client$campaign, linetype = "dashed", color = "#64748B") +
+  scale_y_continuous(labels = scales::percent) +
+  labs(
+    title = "Fitted subscription probability against campaign count",
+    subtitle = "Other covariates fixed at the reference client. Band is a pointwise Wald interval.",
+    x = "Contacts in the current campaign",
+    y = "Fitted probability of subscription"
+  ) +
+  theme_bank()
+```
+
+### Job
+
+Job uses `r refs$job` as the reference level.
+
+```{r job-sentences, results='asis'}
+job_terms <- other_terms[startsWith(other_terms, "job")]
+for (term in job_terms) {
+  level <- sub("^job", "", term)
+  cat(say_or(
+    term,
+    sprintf("clients whose job is %s", level),
+    sprintf("clients whose job is %s", refs$job),
+    sum(train$job == level)
+  ), "\n\n")
+}
+```
+
+```{r job-effect, fig.width=8, fig.height=5}
+job_grid <- factor_probability("job", levels(train$job))
+probability_plot(
+  job_grid,
+  "Fitted subscription probability by job",
+  "Job",
+  angle = 40
+)
+```
+
+### Marital status
+
+Marital status uses `r refs$marital` as the reference level.
+
+```{r marital-sentences, results='asis'}
+marital_terms <- other_terms[startsWith(other_terms, "marital")]
+for (term in marital_terms) {
+  level <- sub("^marital", "", term)
+  cat(say_or(
+    term,
+    sprintf("clients whose marital status is %s", level),
+    sprintf("clients whose marital status is %s", refs$marital),
+    sum(train$marital == level)
+  ), "\n\n")
+}
+```
+
+```{r marital-effect, fig.width=7, fig.height=4.5}
+marital_grid <- factor_probability("marital", levels(train$marital))
+probability_plot(
+  marital_grid,
+  "Fitted subscription probability by marital status",
+  "Marital status"
+)
+```
+
+### Education
+
+Education uses `r refs$education` as the reference level.
+
+```{r education-sentences, results='asis'}
+education_terms <- other_terms[startsWith(other_terms, "education")]
+for (term in education_terms) {
+  level <- sub("^education", "", term)
+  cat(say_or(
+    term,
+    sprintf("clients with %s education", level),
+    sprintf("clients with %s education", refs$education),
+    sum(train$education == level)
+  ), "\n\n")
+}
+```
+
+```{r education-effect, fig.width=7, fig.height=4.5}
+education_grid <- factor_probability("education", levels(train$education))
+probability_plot(
+  education_grid,
+  "Fitted subscription probability by education",
+  "Education"
+)
+```
+
+### Contact channel
+
+Contact channel uses `r refs$contact` as the reference level.
+
+```{r contact-sentences, results='asis'}
+contact_terms <- other_terms[startsWith(other_terms, "contact")]
+for (term in contact_terms) {
+  level <- sub("^contact", "", term)
+  cat(say_or(
+    term,
+    sprintf("clients reached by %s", level),
+    sprintf("clients reached by %s", refs$contact),
+    sum(train$contact == level)
+  ), "\n\n")
+}
+```
+
+```{r contact-effect, fig.width=7, fig.height=4.5}
+contact_grid <- factor_probability("contact", levels(train$contact))
+probability_plot(
+  contact_grid,
+  "Fitted subscription probability by contact channel",
+  "Contact channel"
+)
+```
+
+### Month
+
+Month uses May as the reference level. The upper panel is the adjusted odds ratio of subscription versus May. The lower panel is the fitted probability of subscription with the other covariates held at the reference client. Point size in the upper panel is the number of training contacts.
+
+```{r month-sentences, results='asis'}
+month_terms <- other_terms[startsWith(other_terms, "month")]
+for (term in month_terms) {
+  level <- sub("^month", "", term)
+  cat(say_or(
+    term,
+    sprintf("clients contacted in %s", month_label[[level]]),
+    sprintf("clients contacted in %s", month_label[[refs$month]]),
+    sum(train$month == level)
+  ), "\n\n")
+}
+```
+
+```{r month-effect, fig.width=9, fig.height=9}
+month_n <- train %>%
+  count(month, name = "n") %>%
+  mutate(month = as.character(month))
+month_terms <- names(coef(interpret))[startsWith(names(coef(interpret)), "month")]
+month_or <- tibble(
+  month = sub("^month", "", month_terms),
+  odds_ratio = unname(exp(coef(interpret)[month_terms])),
+  ci_low = unname(exp(other_ci[month_terms, 1])),
+  ci_high = unname(exp(other_ci[month_terms, 2]))
+) %>%
+  bind_rows(tibble(
+    month = refs$month,
+    odds_ratio = 1,
+    ci_low = NA_real_,
+    ci_high = NA_real_
+  )) %>%
+  left_join(month_n, by = "month") %>%
+  mutate(
+    month_name = factor(month_label[month], levels = unname(month_label[month_levels])),
+    contrast = ifelse(
+      is.na(ci_low) | (ci_low <= 1 & ci_high >= 1),
+      "Reference or interval includes 1",
+      "Interval excludes 1"
+    )
+  )
+
+month_prob <- factor_probability("month", month_levels) %>%
+  mutate(month_name = factor(month_label[as.character(level)], levels = levels(month_or$month_name)))
+
+month_or_plot <- ggplot(month_or, aes(month_name, odds_ratio)) +
+  geom_hline(yintercept = 1, linetype = "dashed", color = "#64748B") +
+  geom_errorbar(aes(ymin = ci_low, ymax = ci_high), width = 0.15, color = "#253746") +
+  geom_point(aes(size = n, color = contrast)) +
+  geom_text(
+    aes(label = sprintf("%.2f", odds_ratio)),
+    vjust = -0.9,
+    size = 3,
+    color = "#253746"
+  ) +
+  scale_color_manual(
+    values = c(
+      "Interval excludes 1" = "#298C81",
+      "Reference or interval includes 1" = "#64748B"
+    ),
+    name = NULL
+  ) +
+  scale_size_continuous(name = "Training contacts", range = c(2, 7)) +
+  scale_y_continuous(expand = expansion(mult = c(0.08, 0.18))) +
+  labs(
+    title = "Adjusted odds ratio of subscription by month",
+    subtitle = "May is the reference and is drawn at 1. Intervals are profile intervals.",
+    x = NULL,
+    y = "Odds ratio versus May"
+  ) +
+  theme_bank() +
+  theme(axis.text.x = element_text(angle = 40, hjust = 1, color = "#64748B"))
+
+month_prob_plot <- ggplot(month_prob, aes(month_name, probability)) +
+  geom_errorbar(aes(ymin = low, ymax = high), width = 0.15, color = "#253746") +
+  geom_point(size = 3, color = "#298C81") +
+  scale_y_continuous(labels = scales::percent) +
+  labs(
+    title = "Fitted subscription probability by month",
+    subtitle = "Other covariates fixed at the reference client. Intervals are pointwise Wald intervals.",
+    x = NULL,
+    y = "Fitted probability of subscription"
+  ) +
+  theme_bank() +
+  theme(axis.text.x = element_text(angle = 40, hjust = 1, color = "#64748B"))
+
+month_or_plot / month_prob_plot
+```
+
+These month contrasts hold the other terms fixed, including contact channel. The file has no employment rate, price index, confidence index, Euribor, or employee count, so a month coefficient mixes the calendar with the 2008-2010 campaign regime.
+
+
+## Limits of the month and previous coefficients
+
+```{r limits}
+month_top <- wald_or(interpret) %>%
+  filter(startsWith(term, "month")) %>%
+  mutate(month = sub("^month", "", term)) %>%
+  left_join(
+    count(train, month, name = "n") %>% mutate(month = as.character(month)),
+    by = "month"
+  ) %>%
+  slice_max(odds_ratio, n = 1, with_ties = FALSE)
+stopifnot(nrow(month_top) == 1, !is.na(month_top$n))
+
+train_trim <- train %>% filter(previous <= 20)
+interpret_trim <- glm(
+  subscribe ~ age_c + I(age_c^2) + job + marital + education +
+    balance + housing + loan + contact + month +
+    campaign + previous + poutcome,
+  data = train_trim,
+  family = binomial(link = "logit")
+)
+stopifnot("previous" %in% names(coef(interpret_trim)))
+previous_or <- exp(coef(interpret)[["previous"]])
+previous_or_trim <- exp(coef(interpret_trim)[["previous"]])
+n_tail <- nrow(train) - nrow(train_trim)
+month_label <- c(
+  jan = "January", feb = "February", mar = "March", apr = "April",
+  may = "May", jun = "June", jul = "July", aug = "August",
+  sep = "September", oct = "October", nov = "November", dec = "December"
+)
+```
+
+The month sentences above are the odds of subscription in each month versus May. The largest of those odds ratios is `r month_label[[month_top$month]]`.
+
+Each additional prior contact multiplies the odds of subscription by `r num(previous_or, 3)` (95% Wald confidence interval `r num(exp(coef(interpret)[["previous"]] - qnorm(0.975) * sqrt(vcov(interpret)["previous", "previous"])), 3)` to `r num(exp(coef(interpret)[["previous"]] + qnorm(0.975) * sqrt(vcov(interpret)["previous", "previous"])), 3)`). After the `r n_tail` rows with `previous > 20` are removed, each additional prior contact multiplies the odds of subscription by `r num(previous_or_trim, 3)`. The quoted contrasts above use the fit on all training rows.
+
+## Objective 2
+
+The validation sample remains unused for selection and for scoring. Objective 2 compares classifiers on `bank.csv` with the baseline equation `subscribe ~ campaign + poutcome`. Interactions, and any model that uses `duration`, belong in that comparison. A principal component of the macroeconomic indicators requires `bank-additional-full.csv`.
