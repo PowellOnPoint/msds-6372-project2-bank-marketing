@@ -32,7 +32,7 @@ library(tidyverse)
 library(car)
 library(glmnet)
 library(knitr)
-source("project_theme.r")
+source("Dev/project_theme.r")
 
 wald_or <- function(fit) {
   est <- coef(fit)
@@ -66,7 +66,7 @@ Objective 1 uses `bank-full.csv`. That extract contains `balance` and a prior-co
 The sample unit is a telephone contact. The event is subscription to a long-term deposit. In factor `subscribe`, the first level is `no` and the second level is `yes`, so the binomial model is the probability of subscription.
 
 ```{r ingest}
-bank <- read.csv("../Data/bank-full.csv", sep = ";")
+bank <- read.csv("Data/bank-full.csv", sep = ";")
 stopifnot(sum(is.na(bank)) == 0, sum(duplicated(bank)) == 0)
 
 bank <- bank %>%
@@ -83,7 +83,7 @@ stopifnot(levels(bank$subscribe)[1] == "no")
 The validation sample is `bank.csv`: 10% sample drawn from `bank-full.csv`, same as publisher's for reproducibility. The training sample is the remaining contacts in `bank-full.csv`. The models below are fit to the training sample. 
 
 ```{r split}
-valid_raw <- read.csv("../Data/bank.csv", sep = ";")
+valid_raw <- read.csv("Data/bank.csv", sep = ";")
 raw_names <- names(valid_raw)
 stopifnot(setequal(raw_names, setdiff(names(bank), "subscribe")))
 stopifnot(nrow(anti_join(valid_raw, bank[raw_names], by = raw_names)) == 0)
@@ -108,8 +108,8 @@ loess_span <- 0.5
 
 saveRDS(
   list(
-    train_file = "bank-full.csv",
-    valid_file = "bank.csv",
+    train_file = "Data/bank-full.csv",
+    valid_file = "Data/bank.csv",
     n_train = nrow(train),
     n_valid = nrow(valid),
     pdays_center = pdays_center,
@@ -120,7 +120,7 @@ saveRDS(
 )
 
 split_summary <- tibble(
-  sample = c("bank-full.csv", "training", "validation, bank.csv"),
+  sample = c("Data/bank-full.csv", "training", "validation, Data/bank.csv"),
   n = c(nrow(bank), nrow(train), nrow(valid)),
   subscriptions = c(
     sum(bank$subscribe == "yes"),
@@ -136,6 +136,18 @@ kable(split_summary, digits = 4)
 ```
 
 The training sample has `r nrow(train)` contacts. The validation sample has `r nrow(valid)` contacts. The two sample proportions of subscription differ by `r round(abs(mean(train$subscribe == "yes") - mean(valid$subscribe == "yes")), 4)`.
+
+## Summary Statistics of the Training Data
+
+```{r}
+train %>%
+  select(
+    age, job, marital, education, default, balance,
+    housing, loan, contact, day, month, campaign,
+    pdays, previous, poutcome
+  ) %>%
+  summary()
+```
 
 ## Coding of the predictors
 
