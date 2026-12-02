@@ -599,7 +599,7 @@ for (term in c("poutcomefailure", "poutcomeother")) {
     sprintf("clients whose previous outcome is %s", level),
     "clients whose previous outcome is unknown",
     sum(train$poutcome == level)
-  ), "\n\n")
+  ), "\n\n")10
 }
 ```
 

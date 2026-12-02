@@ -1,0 +1,329 @@
+---
+title: "Comparing the two interpretation equations"
+subtitle: "MSDS 6372: Jacob Turner"
+author: "Aaron Powell"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    toc_depth: 2
+    code_folding: hide
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE)
+options(scipen = 999)
+```
+
+This file places the two interpretation equations on the same figures. `interpretation.Rmd` fits the pre-call equation. `interpretation_duration.Rmd` fits that equation with `duration` added. Both fits use the training contacts. The validation file stays out of the fits.
+
+Call duration is the length of the last contact, in seconds. The pre-call equation omits `duration`. The completed-call equation includes `duration`. Call duration is known when the call ends. Moro, Laureano and Cortez (2011) rank call duration as the strongest input. They state that their predictive model cannot choose whom to contact, because some inputs are known only during the call. The literature review records a logistic AUC of 0.793 without call duration on `bank-additional-full` (Kawasaki and Ueki, 2015) and a logistic AUC of 0.91 with call duration on `bank-full` (Hegselmann et al., 2023). Those two values come from different extracts. The figures below hold the extract and the other terms fixed.
+
+```{r packages}
+library(tidyverse)
+library(knitr)
+source("project_theme.r")
+
+mode_level <- function(x) names(which.max(table(x)))
+
+band <- function(fit, newdata) {
+  pred <- predict(fit, newdata = newdata, type = "link", se.fit = TRUE)
+  z <- qnorm(0.975)
+  tibble(
+    probability = as.numeric(plogis(pred$fit)),
+    low = as.numeric(plogis(pred$fit - z * pred$se.fit)),
+    high = as.numeric(plogis(pred$fit + z * pred$se.fit))
+  )
+}
+
+wald_or <- function(fit, term, scale = 1) {
+  estimate <- unname(coef(fit)[[term]] * scale)
+  standard_error <- unname(sqrt(vcov(fit)[term, term]) * scale)
+  tibble(
+    odds_ratio = exp(estimate),
+    low = exp(estimate - qnorm(0.975) * standard_error),
+    high = exp(estimate + qnorm(0.975) * standard_error)
+  )
+}
+
+one_contrast <- function(fit, model, term, label, scale = 1) {
+  wald_or(fit, term, scale) %>% mutate(model = model, contrast = label)
+}
+
+model_colors <- c("Pre-call" = "#298C81", "Completed call" = "#E07A5F")
+```
+
+## Sample and coding
+
+The training sample is the complement of `bank.csv` inside `bank-full.csv`. The coding matches the two interpretation files. `age_c` is age minus the training mean. Factor references are the modal training level, except housing and personal loan, which use `no`, and previous outcome, which uses `unknown`.
+
+```{r sample}
+bank <- read.csv("../Data/bank-full.csv", sep = ";")
+bank <- bank %>%
+  mutate(subscribe = factor(ifelse(y == "yes", "yes", "no"), levels = c("no", "yes")))
+valid_raw <- read.csv("../Data/bank.csv", sep = ";")
+train <- anti_join(bank, valid_raw, by = names(valid_raw))
+
+age_center <- mean(train$age)
+month_levels <- c(
+  "jan", "feb", "mar", "apr", "may", "jun",
+  "jul", "aug", "sep", "oct", "nov", "dec"
+)
+refs <- list(
+  job = mode_level(train$job),
+  marital = mode_level(train$marital),
+  education = mode_level(train$education),
+  contact = mode_level(train$contact),
+  month = mode_level(train$month)
+)
+
+train <- train %>%
+  mutate(
+    job = relevel(factor(job), ref = refs$job),
+    marital = relevel(factor(marital), ref = refs$marital),
+    education = relevel(factor(education), ref = refs$education),
+    housing = relevel(factor(housing), ref = "no"),
+    loan = relevel(factor(loan), ref = "no"),
+    contact = relevel(factor(contact), ref = refs$contact),
+    month = relevel(factor(month, levels = month_levels), ref = refs$month),
+    poutcome = relevel(factor(poutcome), ref = "unknown"),
+    age_c = age - age_center
+  )
+
+median_duration <- median(train$duration)
+median_duration_no <- median(train$duration[train$subscribe == "no"])
+median_duration_yes <- median(train$duration[train$subscribe == "yes"])
+```
+
+The training sample has `r format(nrow(train), big.mark = ",")` contacts. The training mean age is `r round(age_center, 2)` years. The training median call duration is `r median_duration` seconds. Among contacts with `subscribe` equal to `no`, the median call duration is `r median_duration_no` seconds. Among contacts with `subscribe` equal to `yes`, the median call duration is `r median_duration_yes` seconds.
+
+## The two equations
+
+The pre-call equation is the interpretation equation in `interpretation.Rmd`. The completed-call equation adds `duration`. Age enters as a centered quadratic in both equations.
+
+```{r models}
+precall <- glm(
+  subscribe ~ age_c + I(age_c^2) + job + marital + education +
+    balance + housing + loan + contact + month +
+    campaign + previous + poutcome,
+  data = train,
+  family = binomial(link = "logit")
+)
+completed <- glm(
+  subscribe ~ age_c + I(age_c^2) + job + marital + education +
+    balance + housing + loan + contact + month +
+    campaign + previous + duration + poutcome,
+  data = train,
+  family = binomial(link = "logit")
+)
+stopifnot(precall$converged, completed$converged, "duration" %in% names(coef(completed)))
+
+kable(
+  tibble(
+    equation = c("Pre-call", "Completed call"),
+    parameters = c(precall$rank, completed$rank),
+    AIC = c(AIC(precall), AIC(completed))
+  ),
+  digits = 1
+)
+```
+
+The completed-call equation lowers training AIC by `r round(AIC(precall) - AIC(completed), 1)`. That decrease is the association between call length and subscription. The pre-call equation remains the equation for choosing whom to contact.
+
+The curves below use one reference client. Every term other than the term on the horizontal axis stays at the training median, or at the modal training level. The completed-call curve holds call duration at `r median_duration` seconds. The pre-call curve describes that client without a duration term. Bands are pointwise Wald intervals.
+
+```{r reference-client}
+reference_client <- tibble(
+  age_c = median(train$age) - age_center,
+  job = factor(refs$job, levels = levels(train$job)),
+  marital = factor(refs$marital, levels = levels(train$marital)),
+  education = factor(refs$education, levels = levels(train$education)),
+  balance = median(train$balance),
+  housing = factor(mode_level(train$housing), levels = levels(train$housing)),
+  loan = factor(mode_level(train$loan), levels = levels(train$loan)),
+  contact = factor(refs$contact, levels = levels(train$contact)),
+  month = factor(refs$month, levels = levels(train$month)),
+  campaign = median(train$campaign),
+  previous = median(train$previous),
+  duration = median_duration,
+  poutcome = factor(mode_level(train$poutcome), levels = levels(train$poutcome))
+)
+p_precall <- unname(predict(precall, newdata = reference_client, type = "response"))
+p_completed <- unname(predict(completed, newdata = reference_client, type = "response"))
+```
+
+At that reference client, the pre-call fitted probability of subscription is `r round(p_precall, 3)`. The completed-call fitted probability of subscription is `r round(p_completed, 3)`.
+
+## Odds ratios
+
+Each row is one contrast. The pre-call point holds the other pre-call terms fixed. The completed-call point holds those terms and call duration fixed. The intervals are Wald intervals. The two interpretation files report profile intervals for these single-coefficient contrasts. The axis is a log scale. The dashed line is an odds ratio of 1.
+
+```{r odds-ratios, fig.width=9, fig.height=5.2}
+contrasts <- bind_rows(
+  one_contrast(precall, "Pre-call", "poutcomesuccess", "Previous outcome success versus unknown"),
+  one_contrast(completed, "Completed call", "poutcomesuccess", "Previous outcome success versus unknown"),
+  one_contrast(precall, "Pre-call", "housingyes", "Housing loan yes versus no"),
+  one_contrast(completed, "Completed call", "housingyes", "Housing loan yes versus no"),
+  one_contrast(precall, "Pre-call", "balance", "Balance, plus 1,000 euros", scale = 1000),
+  one_contrast(completed, "Completed call", "balance", "Balance, plus 1,000 euros", scale = 1000),
+  one_contrast(precall, "Pre-call", "campaign", "Campaign, plus one contact"),
+  one_contrast(completed, "Completed call", "campaign", "Campaign, plus one contact"),
+  one_contrast(completed, "Completed call", "duration", "Duration, plus 60 seconds", scale = 60)
+)
+contrasts$model <- factor(contrasts$model, levels = c("Pre-call", "Completed call"))
+contrasts$contrast <- factor(
+  contrasts$contrast,
+  levels = rev(c(
+    "Duration, plus 60 seconds",
+    "Previous outcome success versus unknown",
+    "Housing loan yes versus no",
+    "Balance, plus 1,000 euros",
+    "Campaign, plus one contact"
+  ))
+)
+
+ggplot(contrasts, aes(contrast, odds_ratio, color = model)) +
+  geom_hline(yintercept = 1, linetype = "dashed", color = "#64748B") +
+  geom_errorbar(
+    aes(ymin = low, ymax = high),
+    width = 0.15,
+    position = position_dodge(width = 0.45)
+  ) +
+  geom_point(size = 3, position = position_dodge(width = 0.45)) +
+  coord_flip() +
+  scale_y_log10(breaks = c(0.5, 1, 2, 4, 8, 16), limits = c(0.4, 16)) +
+  scale_color_manual(values = model_colors, name = NULL) +
+  labs(
+    title = "Odds ratios in the two equations",
+    subtitle = "Wald intervals. Completed-call points also hold duration fixed.",
+    x = NULL,
+    y = "Odds ratio"
+  ) +
+  theme_bank()
+```
+
+```{r odds-sentences}
+success_pre <- wald_or(precall, "poutcomesuccess")
+success_done <- wald_or(completed, "poutcomesuccess")
+housing_pre <- wald_or(precall, "housingyes")
+housing_done <- wald_or(completed, "housingyes")
+duration_60 <- wald_or(completed, "duration", scale = 60)
+```
+
+The odds of subscription when the previous outcome is success are `r round(success_pre$odds_ratio, 2)` times the odds when the previous outcome is unknown in the pre-call equation (95% Wald confidence interval `r round(success_pre$low, 2)` to `r round(success_pre$high, 2)`). In the completed-call equation, the odds of subscription when the previous outcome is success are `r round(success_done$odds_ratio, 2)` times the odds when the previous outcome is unknown (95% Wald confidence interval `r round(success_done$low, 2)` to `r round(success_done$high, 2)`).
+
+The odds of subscription for a client with a housing loan are `r round(housing_pre$odds_ratio, 3)` times the odds for a client without a housing loan in the pre-call equation (95% Wald confidence interval `r round(housing_pre$low, 3)` to `r round(housing_pre$high, 3)`). In the completed-call equation, the odds of subscription for a client with a housing loan are `r round(housing_done$odds_ratio, 3)` times the odds for a client without a housing loan (95% Wald confidence interval `r round(housing_done$low, 3)` to `r round(housing_done$high, 3)`).
+
+Each additional 60 seconds of call duration multiplies the odds of subscription by `r round(duration_60$odds_ratio, 3)` in the completed-call equation (95% Wald confidence interval `r round(duration_60$low, 3)` to `r round(duration_60$high, 3)`).
+
+## Age
+
+Both equations use a centered quadratic in age. The two curves use the same reference client. The completed-call curve holds call duration at the training median.
+
+```{r age-curves, fig.width=8, fig.height=4.5}
+age_grid <- tibble(age = seq(18, max(train$age), by = 1))
+age_new <- reference_client[rep(1, nrow(age_grid)), ]
+age_new$age_c <- age_grid$age - age_center
+
+age_pre <- bind_cols(age_grid, band(precall, age_new))
+age_pre$model <- "Pre-call"
+age_done <- bind_cols(age_grid, band(completed, age_new))
+age_done$model <- "Completed call"
+
+vertex <- function(fit) {
+  b1 <- unname(coef(fit)[["age_c"]])
+  b2 <- unname(coef(fit)[["I(age_c^2)"]])
+  age_center - b1 / (2 * b2)
+}
+vertex_pre <- vertex(precall)
+vertex_done <- vertex(completed)
+
+age_both <- bind_rows(age_pre, age_done)
+age_both$model <- factor(age_both$model, levels = c("Pre-call", "Completed call"))
+
+ggplot(age_both, aes(age, probability, color = model, fill = model)) +
+  geom_ribbon(aes(ymin = low, ymax = high), alpha = 0.18, color = NA) +
+  geom_line(linewidth = 1) +
+  scale_y_continuous(labels = scales::percent) +
+  scale_color_manual(values = model_colors, name = NULL) +
+  scale_fill_manual(values = model_colors, name = NULL) +
+  labs(
+    title = "Fitted subscription probability against age",
+    subtitle = "Same reference client. The completed-call curve holds duration at the training median.",
+    x = "Age (years)",
+    y = "Fitted probability of subscription"
+  ) +
+  theme_bank()
+```
+
+The pre-call fitted log-odds reach a minimum at age `r round(vertex_pre, 1)`. The completed-call fitted log-odds reach a minimum at age `r round(vertex_done, 1)`. The completed-call curve sits lower because the reference call lasts `r median_duration` seconds, which is near the median length of a call that does not end in a subscription.
+
+## Previous outcome
+
+Previous outcome is the strongest client-level term in the literature review once call duration is set aside. Each point holds the other covariates at the reference client.
+
+```{r poutcome-curves, fig.width=8, fig.height=4.5}
+poutcome_levels <- levels(train$poutcome)
+poutcome_new <- reference_client[rep(1, length(poutcome_levels)), ]
+poutcome_new$poutcome <- factor(poutcome_levels, levels = poutcome_levels)
+
+poutcome_pre <- bind_cols(level = poutcome_levels, band(precall, poutcome_new))
+poutcome_pre$model <- "Pre-call"
+poutcome_done <- bind_cols(level = poutcome_levels, band(completed, poutcome_new))
+poutcome_done$model <- "Completed call"
+
+poutcome_both <- bind_rows(poutcome_pre, poutcome_done)
+poutcome_both$model <- factor(poutcome_both$model, levels = c("Pre-call", "Completed call"))
+
+ggplot(poutcome_both, aes(level, probability, color = model)) +
+  geom_errorbar(
+    aes(ymin = low, ymax = high),
+    width = 0.15,
+    position = position_dodge(width = 0.45)
+  ) +
+  geom_point(size = 3, position = position_dodge(width = 0.45)) +
+  scale_y_continuous(labels = scales::percent) +
+  scale_color_manual(values = model_colors, name = NULL) +
+  labs(
+    title = "Fitted subscription probability by previous outcome",
+    subtitle = "Same reference client. The completed-call points hold duration at the training median.",
+    x = "Previous campaign outcome",
+    y = "Fitted probability of subscription"
+  ) +
+  theme_bank()
+```
+
+## Call duration
+
+The duration curve belongs only to the completed-call equation. The horizontal range is the 1st to 99th percentile of training duration. The dashed lines are the training median duration for each subscription outcome.
+
+```{r duration-curve, fig.width=9, fig.height=4.5}
+duration_window <- quantile(train$duration, c(0.01, 0.99))
+duration_grid <- tibble(
+  duration = seq(duration_window[1], duration_window[2], length.out = 120)
+)
+duration_new <- reference_client[rep(1, nrow(duration_grid)), ]
+duration_new$duration <- duration_grid$duration
+duration_grid <- bind_cols(duration_grid, band(completed, duration_new))
+
+ggplot(duration_grid, aes(duration, probability)) +
+  geom_ribbon(aes(ymin = low, ymax = high), fill = "#F3D2C7", color = NA) +
+  geom_line(color = "#E07A5F", linewidth = 1) +
+  geom_vline(xintercept = median_duration_no, linetype = "dashed", color = "#253746") +
+  geom_vline(xintercept = median_duration_yes, linetype = "dashed", color = "#298C81") +
+  scale_y_continuous(labels = scales::percent) +
+  labs(
+    title = "Fitted subscription probability against call duration",
+    subtitle = "Slate line: median duration when subscribe is no. Teal line: median duration when subscribe is yes.",
+    x = "Last-contact duration (seconds)",
+    y = "Fitted probability of subscription"
+  ) +
+  theme_bank()
+```
+
+The slate dashed line is `r median_duration_no` seconds, the median duration when `subscribe` is `no`. The teal dashed line is `r median_duration_yes` seconds, the median duration when `subscribe` is `yes`. The training maximum is `r max(train$duration)` seconds and sits outside this window.
+
+## What the comparison supports
+
+The pre-call equation is the interpretation model for choosing whom to contact. The completed-call equation describes the partial association between subscription and the length of a call that has already ended. Prior-campaign success and a housing loan keep the same direction in both equations. The median call that ends in a subscription is longer than the median call that does not. Holding duration at the training median, `r median_duration` seconds, lowers the reference fitted probability relative to the pre-call equation.
