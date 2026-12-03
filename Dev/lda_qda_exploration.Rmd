@@ -1,0 +1,212 @@
+---
+title: "LDA and QDA exploration"
+subtitle: "MSDS 6372: Jacob Turner"
+author: "Isabella Westlauer"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    toc_depth: 3
+    df_print: paged
+    code_folding: show
+---
+
+```{r setup}
+# Apply custom theme to all ggplots
+source("Dev/project_theme.R")
+theme_set(theme_bank())
+library(ggplot2)
+```
+## 1. Define the classification objective
+
+Predict whether a contact subscribes to a term deposit using information available before the call. Treat `yes` as the positive class and exclude `duration` only for pre-call screening. For prediction on completed calls, include `duration`. LDA estimates a common within-class covariance matrix, giving a linear decision boundary in the supplied predictors. QDA estimates a covariance matrix for each class, allowing a quadratic boundary.
+
+Consider prevalence when evaluating the models. The response is imbalanced, with only 11.7% of contacts subscribing in the training set. A model that always predicts `no` would achieve 88.3% accuracy, but it would not identify any subscribers.
+
+Consider the cost of false positives and false negatives. A false positive is a wasted call to a contact who would not subscribe, while a false negative is a missed opportunity to convert a contact into a subscriber. The cost of a false negative is likely higher than that of a false positive, so you may want to favor sensitivity over specificity when choosing a decision threshold.
+
+## 2. Reuse the project split
+
+Use `bank-additional.csv` for validation and the remaining rows of `bank-additional-full.csv` for training. Keep validation aside while choosing predictors, preprocessing, priors, or a decision threshold.
+
+```{r split}
+bank <- read.csv("Data/bank-additional-full.csv", sep = ";") # 41,188 rows
+# Inspecting in Excel shows there are 12 duplicate rows in the full data. While some clients may have exactly the same characteristics, duplicates can cause problems for cross-validation and QDA, so remove them here.
+bank <- bank[!duplicated(bank), ] # 41,176 rows
+stopifnot(sum(is.na(bank)) == 0, sum(duplicated(bank)) == 0)
+bank <- bank %>%
+  mutate(
+    subscribe = factor(ifelse(y == "yes", "yes", "no"), levels = c("no", "yes"))
+  )
+stopifnot(levels(bank$subscribe)[1] == "no")
+
+valid_raw <- read.csv("Data/bank-additional.csv", sep = ";") # 4,119 rows
+
+# Check that the columns in the validation set match the training set, except for the response variable.
+stopifnot(setequal(names(valid_raw), setdiff(names(bank), "subscribe")))
+# Check that the validation set is a subset of the training set.
+stopifnot(nrow(anti_join(valid_raw, bank[names(valid_raw)], by = names(valid_raw))) == 0)
+
+valid <- valid_raw %>%
+  mutate(
+    subscribe = factor(ifelse(y == "yes", "yes", "no"), levels = c("no", "yes"))
+  )
+train <- anti_join(bank, valid_raw, by = names(valid_raw)) # 37,057 rows
+# Check that the number of rows in the training and validation sets sum to the number of rows in the full data, and that there are no overlapping rows between the two sets.
+stopifnot(
+  nrow(train) + nrow(valid) == nrow(bank),
+  nrow(semi_join(train, valid_raw, by = names(valid_raw))) == 0
+)
+
+pdays_center <- median(train$pdays[train$pdays != -1])
+age_center <- mean(train$age)
+month_levels <- c(
+  "jan", "feb", "mar", "apr", "may", "jun",
+  "jul", "aug", "sep", "oct", "nov", "dec"
+)
+
+# check the balance/proportion of yes and no in the training set
+prop.table(table(train$subscribe))
+```
+The training sample has `r nrow(train)` contacts. The validation sample has `r nrow(valid)` contacts. The two sample proportions of subscription differ by `r round(abs(mean(train$subscribe == "yes") - mean(valid$subscribe == "yes")), 4)`.
+
+## 3. Examine the predictors and check assumptions of LDA and QDA
+
+- We start with `age` and `campaign` in both models (we cannot use categorical variables in LDA/QDA). Plot their distributions and a scatterplot by subscription status using training data. Look for skew, outliers, and differences in spread and correlation between classes. 
+
+Assumptions of LDA: 
+Are the predictors multivariate normal? 
+Is each class of the predictors linearly related to the response? 
+Are the covariance matrices of the predictors equal across classes? If not, QDA may be preferable.
+
+```{r}
+# distribution of age and campaign by class
+
+train %>%
+  select(subscribe, age, campaign) %>%
+  pivot_longer(cols = c(age, campaign), names_to = "predictor", values_to = "value") %>%
+  ggplot(aes(x = value, fill = subscribe)) +
+  geom_histogram(bins = 30, alpha = 0.5, position = "identity") +
+    scale_fill_manual(
+      values = subscription_colors,
+      labels = c(
+        "no" = "Not Subscribed",
+        "yes" = "Subscribed"
+      ),
+      name = NULL
+    ) +
+  facet_wrap(~predictor, scales = "free")
+```
+
+The histograms show that the distributions of `age` and `campaign` differ between the two classes. The `age` distribution is right-skewed for both classes, with a higher concentration of younger contacts in the `no` class. The `campaign` distribution is also right-skewed, with a higher number of contacts in the `no` class having fewer contacts during the campaign. These differences suggest that both predictors may be informative for distinguishing between subscribers and non-subscribers.
+
+Because the distributions of the predictors are skewed, the assumption of multivariate normality may not hold. However, LDA and QDA can still perform well even when this assumption is violated, especially with larger sample sizes.
+
+```{r}
+  labs(title = "Distribution of Age and Campaign by Subscription", x = "Value", y = "Count", fill = "Subscription Status")
+
+# scatterplot
+train %>%
+  ggplot(aes(x = age, y = campaign, color = subscribe)) +
+  geom_point(alpha = 0.5) +
+  scale_color_manual(
+    values = subscription_colors,
+    labels = c(
+      "no" = "Not Subscribed",
+      "yes" = "Subscribed"
+    ),
+    name = NULL
+  ) +
+  labs(title = "Scatterplot of Age vs Campaign by Subscription", x = "Age", y = "Number of Contacts During Campaign", color = "Subscription Status")
+```
+
+This scatterplot shows that there is still overlap between the classes, indicating that these two predictors alone may not be sufficient for perfect classification.
+
+Estimate covariance matrices for each class to check the assumption of equal covariance matrices in LDA. If the covariance matrices are significantly different, QDA may be more appropriate.
+
+```{r}
+age_campaign_by_class <- split(train[c("age", "campaign")], train$subscribe)
+lapply(age_campaign_by_class, cov)
+```
+
+Both correlations between the predictors are near zero, so age and campaign have very little linear association within either class. Subscribers have a wider spread of ages and a narrower spread in campaign. QDA relaxes the assumption on the variance-covariance matrix being the same between classes, so the decision boundary doesn't have to be a straight line.
+
+## 4. Fit and compare on training data
+
+Use empirical training class proportions as the starting priors. The starter fits below use two predictors so you can inspect the class covariance estimates before trying a larger model.
+
+```{r}
+library(caret)
+fitControl<-trainControl(method="repeatedcv",
+                        number=5, # 5 folds
+                        repeats=1, # 1 repeat k-fold cross validation
+                        classProbs=TRUE, # compute class probabilities for classification model
+                        summaryFunction=mnLogLoss) # calculates the multinomial logarithmic loss (minus log-likelihood) for classification models to evaluate predicted class probabilities
+```
+
+Fit a baseline LDA model using the `train` function from the `caret` package. The model predicts subscription status based on age and campaign contacts.
+
+```{r}
+lda.fit<-train(subscribe ~ age + campaign,
+               data=train,
+               method="lda",
+               trControl=fitControl,
+               metric="logLoss")
+#Computing predicted probabilities on the training data
+predictions <- predict(lda.fit, valid, type = "prob")[,"yes"]
+```
+
+The panels compare observed training classes with LDA classifications on validation at an illustrative probability threshold of 0.11. 
+
+```{r lda-classification-plot, fig.width=10}
+lda_plot_threshold <- 0.11
+lda_valid_probability <- predict(lda_fit, newdata = valid)$posterior[, "yes"]
+
+lda_plot_data <- bind_rows(
+  transmute(train, age, campaign, classification = subscribe,
+            panel = "Training: observed"),
+  transmute(valid, age, campaign,
+            classification = factor(ifelse(lda_valid_probability >= lda_plot_threshold,
+                                           "yes", "no"),
+                                    levels = levels(train$subscribe)),
+            panel = "Validation: LDA predicted")
+) %>%
+  arrange(classification)
+
+ggplot(lda_plot_data, aes(x = age, y = campaign, color = classification)) +
+  geom_point(alpha = 0.45, size = 1) +
+  facet_wrap(~panel, nrow = 1) +
+  scale_color_manual(values = subscription_colors, drop = FALSE) +
+  labs(x = "Age", y = "Campaign contacts", color = "Subscription") +
+  theme_bank()
+```
+
+## TODO: Try a different LDA Model
+## TODO: Add a QDA Model
+- Use the same stratified cross-validation folds for LDA and QDA. Compare the two-predictor baseline with any expanded specifications using results from the assessment folds.
+
+
+- Compare ROC AUC and precision-recall AUC from the `yes` posterior probabilities. For class decisions, compare sensitivity, specificity, and precision. With an imbalanced response, also report the accuracy of always predicting `no`.
+
+- If you choose a threshold other than 0.50, select it from training cross-validation predictions using a stated criterion, such as a sensitivity target. Record the predictor set, priors, and threshold before scoring validation.
+
+## 5. Score the final models on validation
+
+After finalizing your choices, refit each model specification on all training rows. The chunk below is disabled so you can develop the models before scoring validation. Update the fits and thresholds as needed, then enable the chunk.
+
+```{r validation, eval=FALSE}
+lda_p <- predict(lda_fit, newdata = valid)$posterior[, "yes"]
+qda_p <- predict(qda_fit, newdata = valid)$posterior[, "yes"]
+lda_threshold <- 0.11
+qda_threshold <- 0.50
+
+table(observed = valid$subscribe,
+      predicted = factor(ifelse(lda_p >= lda_threshold, "yes", "no"),
+                         levels = c("no", "yes")))
+table(observed = valid$subscribe,
+      predicted = factor(ifelse(qda_p >= qda_threshold, "yes", "no"),
+                         levels = c("no", "yes")))
+```
+
+## TODO: Summarize the validation metrics for both models in one table. Include a logistic benchmark if it uses the same held-out rows and pre-call information. Discuss whether QDA's flexibility improved held-out performance and how the models differed in identifying subscribers.
