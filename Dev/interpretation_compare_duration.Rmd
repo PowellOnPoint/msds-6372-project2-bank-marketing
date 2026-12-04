@@ -16,9 +16,9 @@ knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE)
 options(scipen = 999)
 ```
 
-This file places the two interpretation equations on the same figures. `interpretation.Rmd` fits the pre-call equation. `interpretation_duration.Rmd` fits that equation with `duration` added. Both fits use the training contacts. The validation file stays out of the fits.
+This file compares two interpretation equations derived from penalized regression. One equation excluding `duration` for pre-call screening and one completed-call equation including `duration`. `interpretation.Rmd` fits the pre-call equation. `interpretation_duration.Rmd` fits that equation with `duration` added. Both fits use `bank-full.csv` screened for missing values, inconsistent coding and duplicates then the validation sample `bank.csv` was excluded from the training contacts.
 
-Call duration is the length of the last contact, in seconds. The pre-call equation omits `duration`. The completed-call equation includes `duration`. Call duration is known when the call ends. Moro, Laureano and Cortez (2011) rank call duration as the strongest input. They state that their predictive model cannot choose whom to contact, because some inputs are known only during the call. The literature review records a logistic AUC of 0.793 without call duration on `bank-additional-full` (Kawasaki and Ueki, 2015) and a logistic AUC of 0.91 with call duration on `bank-full` (Hegselmann et al., 2023). Those two values come from different extracts. The figures below hold the extract and the other terms fixed.
+Call duration is the length of the last contact, kept in seconds for quick interpretation. Call duration is known when the call ends. Moro, Laureano and Cortez (2011) rank call duration as the strongest input. They state that their predictive model cannot choose whom to contact, because some inputs are known only during the call. The literature review records a logistic AUC of 0.793 without call duration on `bank-additional-full` (Kawasaki and Ueki, 2015) and a logistic AUC of 0.91 with call duration on `bank-full` (Hegselmann et al., 2023). Those two values come from different extracts. The figures below hold the extract and the other terms fixed.
 
 ```{r packages}
 library(tidyverse)
@@ -27,6 +27,7 @@ source("project_theme.r")
 
 mode_level <- function(x) names(which.max(table(x)))
 
+# Helper for charts
 band <- function(fit, newdata) {
   pred <- predict(fit, newdata = newdata, type = "link", se.fit = TRUE)
   z <- qnorm(0.975)
@@ -37,6 +38,7 @@ band <- function(fit, newdata) {
   )
 }
 
+# Helper for comparing odds ratios in tabular form
 wald_or <- function(fit, term, scale = 1) {
   estimate <- unname(coef(fit)[[term]] * scale)
   standard_error <- unname(sqrt(vcov(fit)[term, term]) * scale)
@@ -47,6 +49,7 @@ wald_or <- function(fit, term, scale = 1) {
   )
 }
 
+# Helper comparing contrasts in tabular form
 one_contrast <- function(fit, model, term, label, scale = 1) {
   wald_or(fit, term, scale) %>% mutate(model = model, contrast = label)
 }
@@ -56,20 +59,24 @@ model_colors <- c("Pre-call" = "#298C81", "Completed call" = "#E07A5F")
 
 ## Sample and coding
 
-The training sample is the complement of `bank.csv` inside `bank-full.csv`. The coding matches the two interpretation files. `age_c` is age minus the training mean. Factor references are the modal training level, except housing and personal loan, which use `no`, and previous outcome, which uses `unknown`.
+The training sample is the complement of `bank.csv` inside `bank-full.csv`. The coding matches the two interpretation files. `age_c` is age minus the training mean. Model references for comparison are the most common value, except housing and personal loan, which use `no`, and previous outcome, which uses `unknown`.
 
 ```{r sample}
 bank <- read.csv("../Data/bank-full.csv", sep = ";")
 bank <- bank %>%
   mutate(subscribe = factor(ifelse(y == "yes", "yes", "no"), levels = c("no", "yes")))
 valid_raw <- read.csv("../Data/bank.csv", sep = ";")
+# Remove bank.csv from bank-full.csv
 train <- anti_join(bank, valid_raw, by = names(valid_raw))
 
+# Not scaling for interpretation
 age_center <- mean(train$age)
 month_levels <- c(
   "jan", "feb", "mar", "apr", "may", "jun",
   "jul", "aug", "sep", "oct", "nov", "dec"
 )
+
+# Use most common reference
 refs <- list(
   job = mode_level(train$job),
   marital = mode_level(train$marital),
@@ -77,7 +84,6 @@ refs <- list(
   contact = mode_level(train$contact),
   month = mode_level(train$month)
 )
-
 train <- train %>%
   mutate(
     job = relevel(factor(job), ref = refs$job),
@@ -91,6 +97,7 @@ train <- train %>%
     age_c = age - age_center
   )
 
+# Compare splits
 median_duration <- median(train$duration)
 median_duration_no <- median(train$duration[train$subscribe == "no"])
 median_duration_yes <- median(train$duration[train$subscribe == "yes"])
@@ -98,9 +105,22 @@ median_duration_yes <- median(train$duration[train$subscribe == "yes"])
 
 The training sample has `r format(nrow(train), big.mark = ",")` contacts. The training mean age is `r round(age_center, 2)` years. The training median call duration is `r median_duration` seconds. Among contacts with `subscribe` equal to `no`, the median call duration is `r median_duration_no` seconds. Among contacts with `subscribe` equal to `yes`, the median call duration is `r median_duration_yes` seconds.
 
-## The two equations
+## Equation
+---
+Note: needs summary of methods of deriving equation before comparing duration. For example, penalized regression with 10 fold cross validation determined to removed default, days, pdays... 
+---
 
 The pre-call equation is the interpretation equation in `interpretation.Rmd`. The completed-call equation adds `duration`. Age enters as a centered quadratic in both equations.
+
+\begin{equation}
+\begin{aligned}
+\log\left(\frac{P(\text{subscribe} = 1)}{1 - P(\text{subscribe} = 1)}\right) &= \beta_0 + \beta_1 \text{age_c} + \beta_2 \text{age_c}^2 + \boldsymbol{\beta}_3^\top \mathbf{job} + \boldsymbol{\beta}_4^\top \mathbf{marital} \\
+&\quad + \boldsymbol{\beta}_5^\top \mathbf{education} + \beta_6 \text{balance} + \beta_7 \text{housing} + \beta_8 \text{loan} \\
+&\quad + \boldsymbol{\beta}_9^\top \mathbf{contact} + \boldsymbol{\beta}_{10}^\top \mathbf{month} + \beta_{11} \text{campaign} \\
+&\quad + \beta_{12} \text{previous} + \boldsymbol{\beta}_{13}^\top \mathbf{poutcome}
+\end{aligned}
+\end{equation}
+
 
 ```{r models}
 precall <- glm(

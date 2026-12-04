@@ -1,0 +1,867 @@
+---
+title: "Objective 2: Prediction"
+subtitle: "MSDS 6372: Jacob Turner"
+author: "Aaron Powell"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    toc_depth: 2
+    code_folding: hide
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE)
+options(scipen = 999)
+```
+
+This memo chooses a classifier for a completed contact in `bank-additional-full.csv`. The event is subscription to a term deposit. Call duration is a predictor in every model, so the comparison is about the classifier. The five classifiers are a baseline logit, a lasso logit whose candidate columns are the main effects, two squares, and every two-way product, the same lasso with the five macroeconomic indicators replaced by three principal-component scores, a quadratic discriminant analysis on the standardized numeric columns, and a classification tree.
+
+The scores apply to a finished call. Duration is known when the call ends.
+
+```{r packages}
+library(tidyverse)
+library(knitr)
+library(glmnet)
+library(pROC)
+library(caret)
+library(tree)
+source("project_theme.r")
+
+num <- function(x, digits = 3) formatC(as.numeric(x), format = "f", digits = digits)
+
+# Training cutoff for the confusion-matrix rates.
+#
+# Unit 9 fixes a threshold at 0.5, and also walks a grid looking for the
+# cutoff where sensitivity and specificity are closest. Unit 12 then asks
+# for "the best threshold provided by the ROC curve functions" and says
+# that choice does not take the prevalence into account. In pROC that
+# best point is best.method = "youden" (the same point as print.thres = "best").
+# The units use the function. They do not derive the index.
+#
+# Youden (1950) defines, at a cutoff c,
+#   J(c) = sensitivity(c) + specificity(c) - 1.
+# Sensitivity(c) is the share of events with fitted probability at least c.
+# Specificity(c) is the share of non-events with fitted probability below c.
+# The -1 does not depend on c, so the cutoff that maximizes J is the cutoff
+# that maximizes sensitivity + specificity.
+#
+# On the ROC plot the chance diagonal is the line sensitivity = 1 - specificity.
+# The vertical distance from an ROC point down to that line is
+#   sensitivity - (1 - specificity) = sensitivity + specificity - 1 = J(c).
+# Maximizing J picks the ROC point farthest above the diagonal.
+# pROC::coords runs that search over the cutoffs in the sample.
+#
+# Several cutoffs can share the same J. The median of the finite ties is
+# the one number used below, so the reported cutoff does not depend on
+# which tied value pROC lists first.
+#
+# Why this cutoff, rather than 0.5: the training subscription proportion
+# is near 0.11. A rule that calls only when the fitted probability exceeds
+# 0.5 leaves almost every contact off the list, and the confusion matrix
+# then mostly restates that rarity. Youden does not fix the cutoff at 0.5.
+# It also does not use the prevalence, which is the Unit 12 caveat, and it
+# does not use a cost ratio. A Bayes cutoff would need the Unit 9 profit
+# matrix (euros gained from a subscription, euros lost on a wasted contact).
+# Those euros are not in the file. The cutoff is computed from training
+# probabilities and then applied to the validation probabilities.
+# Validation labels do not choose it.
+youden_cutoff <- function(prob, event) {
+  roc_obj <- pROC::roc(
+    event, prob,
+    levels = c("no", "yes"), direction = "<", quiet = TRUE
+  )
+  best <- pROC::coords(
+    roc_obj,
+    x = "best",
+    best.method = "youden",
+    ret = "threshold",
+    transpose = FALSE
+  )
+  cut <- best$threshold[is.finite(best$threshold)]
+  if (length(cut) == 0) stop("No finite Youden cutoff")
+  median(cut)
+}
+
+score_split <- function(model_name, train_prob, valid_prob) {
+  cut <- youden_cutoff(train_prob, train$subscribe)
+  pred <- factor(ifelse(valid_prob >= cut, "yes", "no"), levels = c("no", "yes"))
+  cm <- confusionMatrix(pred, valid$subscribe, positive = "yes")
+  roc_obj <- pROC::roc(
+    valid$subscribe, valid_prob,
+    levels = c("no", "yes"), direction = "<", quiet = TRUE
+  )
+  ci <- pROC::ci.auc(roc_obj)
+  by <- cm$byClass
+  tibble(
+    model = model_name,
+    threshold = cut,
+    sensitivity = unname(by["Sensitivity"]),
+    specificity = unname(by["Specificity"]),
+    prevalence = unname(by["Prevalence"]),
+    ppv = unname(by["Pos Pred Value"]),
+    npv = unname(by["Neg Pred Value"]),
+    auroc = as.numeric(pROC::auc(roc_obj)),
+    auroc_low = unname(ci[1]),
+    auroc_high = unname(ci[3]),
+    tp = unname(cm$table["yes", "yes"]),
+    fp = unname(cm$table["yes", "no"]),
+    fn = unname(cm$table["no", "yes"]),
+    tn = unname(cm$table["no", "no"])
+  )
+}
+
+mode_level <- function(x) names(which.max(table(x)))
+
+# A colon is a two-way product from the formula operator ^2.
+# A name containing ^2 is an I() square. Every other slope is a main effect.
+term_role <- function(term) {
+  ifelse(
+    grepl(":", term, fixed = TRUE),
+    "Two-way product",
+    ifelse(grepl("^2", term, fixed = TRUE), "Square", "Main effect")
+  )
+}
+```
+
+## Decisions
+
+The validation sample is every remaining row of `bank-additional.csv`. The training sample is the complement of that file inside `bank-additional-full.csv`, after exact duplicate rows are removed. The publisher file is a 10 percent sample, and the same months occur on both sides of the split.
+
+`pdays` stays out of every model. The value 999 is the publisher's code for no prior contact, and that code also marks contacts with a positive `previous`. A numeric slope would treat 999 as a day count.
+
+`default` stays out of every model. The training level `yes` has no subscriptions, so a logistic coefficient for that level is not finite. The rows stay in both samples.
+
+Housing and personal loan record `unknown` on the same contacts. Housing keeps that level. Personal loan is recoded to `no` on those rows, so the design contains the pattern once.
+
+k-means stays out. A cluster label on the macro profiles partitions the same economic regimes the principal components summarize, and the label discards the within-regime distance the scores keep.
+
+k-nearest neighbors stays out. Job, month, and education are unordered categories. A Euclidean distance on their dummy coding is not a client similarity, and two contacts who share a macro profile have distance zero on those indicators regardless of the other columns. The nonparametric classifier in this comparison is the classification tree.
+
+The macroeconomic block enters the principal-component logit as three scores from a scaled training `prcomp`. An unscaled decomposition would assign the first component to `nr.employed`, because that column is recorded near 5,000. The subscription indicator does not enter the decomposition. The validation scores use the training center, scale, and rotation.
+
+The quadratic discriminant analysis uses standardized age, duration, campaign, previous, and the five macroeconomic indicators. The principal-component scores stay in the penalized logit. They do not enter the discriminant fit. Linear discriminant analysis would use one within-class covariance for both classes. This fit allows a separate covariance in each class. Job, education, month, and the other factors stay in the logits. A normal distribution is not defined on those factors.
+
+The classification tree is fit with `tree` to the subscription factor. The same function fits the regression trees in the Unit 2 and Unit 3 scripts. With a factor response, each split reduces multinomial deviance. The control is the package default. A terminal node holds at least 10 training contacts (`minsize = 10`). A split sends at least 5 contacts to each child (`mincut = 5`). A split reduces the deviance by at least 1 percent of the root deviance (`mindev = 0.01`). The validation sample does not choose those three numbers. Job, month, and education stay as factors, because a tree sends levels down the two branches of a split. The five macroeconomic indicators enter the tree as themselves. A split on one predictor followed by a split on a second predictor is the tree's interaction, so the tree formula does not need a product written out.
+
+## Sample
+
+```{r split}
+full <- read.csv("../Data/bank-additional-full.csv", sep = ";", stringsAsFactors = FALSE)
+valid_raw <- read.csv("../Data/bank-additional.csv", sep = ";", stringsAsFactors = FALSE)
+stopifnot(
+  sum(is.na(full)) == 0,
+  nrow(anti_join(valid_raw, full, by = names(valid_raw))) == 0,
+  sum(duplicated(valid_raw)) == 0
+)
+
+n_extra_copies <- sum(duplicated(full))
+full <- full %>% distinct()
+stopifnot(nrow(anti_join(valid_raw, full, by = names(valid_raw))) == 0)
+
+valid <- semi_join(full, valid_raw, by = names(valid_raw))
+train <- anti_join(full, valid_raw, by = names(valid_raw))
+stopifnot(
+  nrow(valid) == nrow(valid_raw),
+  nrow(train) + nrow(valid) == nrow(full),
+  nrow(semi_join(train, valid_raw, by = names(valid_raw))) == 0
+)
+
+train <- train %>%
+  mutate(subscribe = factor(ifelse(y == "yes", "yes", "no"), levels = c("no", "yes")))
+valid <- valid %>%
+  mutate(subscribe = factor(ifelse(y == "yes", "yes", "no"), levels = c("no", "yes")))
+
+p_train <- mean(train$subscribe == "yes")
+p_valid <- mean(valid$subscribe == "yes")
+split_summary <- tibble(
+  sample = c("Training complement", "Validation, bank-additional.csv"),
+  n = c(nrow(train), nrow(valid)),
+  subscriptions = c(sum(train$subscribe == "yes"), sum(valid$subscribe == "yes")),
+  proportion = c(p_train, p_valid)
+) %>%
+  mutate(se = sqrt(proportion * (1 - proportion) / n))
+kable(split_summary, digits = 4)
+```
+
+`bank-additional-full.csv` contributes `r n_extra_copies` extra exact copies. After those copies are removed, the file has `r nrow(full)` distinct rows. The training sample has `r nrow(train)` contacts and subscription proportion `r num(p_train, 4)` (SE `r num(split_summary$se[1], 4)`). The validation sample has `r nrow(valid)` contacts and subscription proportion `r num(p_valid, 4)` (SE `r num(split_summary$se[2], 4)`).
+
+Penalties, principal-component directions, the discriminant fit, the tree, and the probability cutoff are computed from the training sample. Validation labels enter only the comparison metrics.
+
+```{r exclusions}
+n_pdays_impure <- sum(train$pdays == 999 & train$previous > 0)
+n_default_train <- sum(train$default == "yes")
+n_default_train_yes <- sum(train$default == "yes" & train$subscribe == "yes")
+n_default_valid <- sum(valid$default == "yes")
+n_unknown_pattern <- sum(train$housing == "unknown" & train$loan == "unknown")
+stopifnot(
+  all((train$previous == 0) == (train$poutcome == "nonexistent")),
+  all((train$housing == "unknown") == (train$loan == "unknown")),
+  n_default_train_yes == 0
+)
+```
+
+On the training sample, `pdays == 999` and `previous > 0` occur together on `r n_pdays_impure` contacts. `default == "yes"` occurs on `r n_default_train` training contacts and on `r n_default_valid` validation contact. The shared housing and loan `unknown` pattern covers `r n_unknown_pattern` training contacts. `previous == 0` and `poutcome == "nonexistent"` are the same training rows, so the no-prior state enters the logits once, as the reference level of `poutcome`. `previous` remains as the count of prior contacts.
+
+## Macro principal components
+
+The five indicators are `emp.var.rate`, `cons.price.idx`, `cons.conf.idx`, `euribor3m`, and `nr.employed`. Each indicator is constant across the contacts in one period, so the training correlation is a contact-weighted description of the 2008–2010 regimes. Components are retained until the cumulative proportion of standardized variance reaches 90 percent.
+
+```{r pca, fig.width=8, fig.height=4.2}
+macro_names <- c(
+  "emp.var.rate", "cons.price.idx", "cons.conf.idx", "euribor3m", "nr.employed"
+)
+macro_cor <- cor(train[macro_names])
+kable(macro_cor, digits = 3)
+
+pca_unscaled <- prcomp(train[macro_names], center = TRUE, scale. = FALSE)
+unscaled_share <- (pca_unscaled$sdev[1]^2) / sum(pca_unscaled$sdev^2)
+unscaled_leader <- names(which.max(abs(pca_unscaled$rotation[, 1])))
+
+pca <- prcomp(train[macro_names], center = TRUE, scale. = TRUE)
+eig <- pca$sdev^2
+variance_share <- eig / sum(eig)
+cumulative_share <- cumsum(variance_share)
+n_pc <- which(cumulative_share >= 0.90)[1]
+stopifnot(n_pc == 3)
+
+scree <- tibble(
+  component = factor(
+    paste0("PC", seq_along(variance_share)),
+    levels = paste0("PC", seq_along(variance_share))
+  ),
+  proportion = variance_share,
+  cumulative = cumulative_share,
+  status = if_else(seq_along(variance_share) <= n_pc, "Retained", "Not retained")
+)
+kable(scree %>% mutate(component = as.character(component)), digits = 3)
+
+ggplot(scree, aes(component, proportion, fill = status)) +
+  geom_col(width = 0.7) +
+  scale_y_continuous(labels = scales::percent, limits = c(0, 1)) +
+  scale_fill_manual(values = c("Retained" = "#298C81", "Not retained" = "#D9E2E8")) +
+  labs(
+    title = "Share of standardized macro variance",
+    subtitle = "Training contacts. Retention stops at a cumulative share of 90 percent.",
+    x = "Component",
+    y = "Proportion of variance",
+    fill = NULL
+  ) +
+  theme_bank()
+
+loadings <- as.data.frame(pca$rotation[, 1:3])
+loadings$indicator <- rownames(loadings)
+kable(loadings[, c("indicator", "PC1", "PC2", "PC3")], digits = 3)
+
+train$pc1 <- pca$x[, 1]
+train$pc2 <- pca$x[, 2]
+train$pc3 <- pca$x[, 3]
+valid_scores <- predict(pca, newdata = valid[macro_names])
+valid$pc1 <- valid_scores[, 1]
+valid$pc2 <- valid_scores[, 2]
+valid$pc3 <- valid_scores[, 3]
+```
+
+The largest absolute loading on the unscaled first component belongs to `r unscaled_leader`, and that component carries `r num(unscaled_share, 3)` of the unscaled variance. The scaled decomposition is the one used below. The first component carries `r num(variance_share[1], 3)` of the standardized variance, the first two carry `r num(cumulative_share[2], 3)`, and the first three carry `r num(cumulative_share[3], 3)`. `PC4` and `PC5` carry `r num(sum(variance_share[4:5]), 3)` together and are omitted. The sign of a component is a property of the singular vectors. `PC1` loads in one direction on the employment-variation rate, Euribor, and the employee count. `PC2` is dominated by the consumer-confidence loading. `PC3` contrasts the consumer-price loading with the employee-count loading.
+
+## Coding
+
+`age_c` is age minus the training mean age. The square of centered age and the square of duration enter the lasso formulas as candidate polynomials. Every two-way product of the main-effect predictors enters those formulas as well. Job, marital status, education, contact, month, and day of week use the modal training level as the reference. Housing and the recoded personal loan use `no`. Previous outcome uses `nonexistent`. The tree uses this same factor coding. A tree split partitions the levels that occur in the node.
+
+```{r code-predictors}
+age_center <- mean(train$age)
+month_levels <- c(
+  "mar", "apr", "may", "jun",
+  "jul", "aug", "sep", "oct", "nov", "dec"
+)
+stopifnot(all(month_levels %in% train$month), all(train$month %in% month_levels))
+dow_levels <- c("mon", "tue", "wed", "thu", "fri")
+refs <- list(
+  job = mode_level(train$job),
+  marital = mode_level(train$marital),
+  education = mode_level(train$education),
+  contact = mode_level(train$contact),
+  month = mode_level(train$month),
+  day_of_week = mode_level(train$day_of_week)
+)
+
+train <- train %>%
+  mutate(
+    job = relevel(factor(job), ref = refs$job),
+    marital = relevel(factor(marital), ref = refs$marital),
+    education = relevel(factor(education), ref = refs$education),
+    housing = relevel(factor(housing), ref = "no"),
+    loan = factor(ifelse(loan == "unknown", "no", loan), levels = c("no", "yes")),
+    contact = relevel(factor(contact), ref = refs$contact),
+    month = relevel(factor(month, levels = month_levels), ref = refs$month),
+    day_of_week = relevel(factor(day_of_week, levels = dow_levels), ref = refs$day_of_week),
+    poutcome = relevel(factor(poutcome), ref = "nonexistent"),
+    age_c = age - age_center
+  )
+
+valid <- valid %>%
+  mutate(
+    job = factor(job, levels = levels(train$job)),
+    marital = factor(marital, levels = levels(train$marital)),
+    education = factor(education, levels = levels(train$education)),
+    housing = factor(housing, levels = levels(train$housing)),
+    loan = factor(ifelse(loan == "unknown", "no", loan), levels = levels(train$loan)),
+    contact = factor(contact, levels = levels(train$contact)),
+    month = factor(month, levels = levels(train$month)),
+    day_of_week = factor(day_of_week, levels = levels(train$day_of_week)),
+    poutcome = factor(poutcome, levels = levels(train$poutcome)),
+    age_c = age - age_center
+  )
+
+stopifnot(
+  !anyNA(train$pc1), !anyNA(valid$pc3),
+  !anyNA(train$age_c), !anyNA(valid$age_c),
+  identical(levels(valid$poutcome), levels(train$poutcome)),
+  identical(levels(valid$month), levels(train$month))
+)
+```
+
+The training mean age is `r num(age_center, 2)` years. The modal references are job `r refs$job`, marital status `r refs$marital`, education `r refs$education`, contact `r refs$contact`, month `r refs$month`, and day of week `r refs$day_of_week`. January and February do not occur in this extract.
+
+## Baseline logit
+
+The baseline equation is the Objective 1 two-term equation plus duration, re-estimated on these training contacts. The fit is unpenalized maximum likelihood.
+
+```{r baseline}
+baseline <- glm(
+  subscribe ~ campaign + poutcome + duration,
+  data = train,
+  family = binomial(link = "logit")
+)
+stopifnot(baseline$converged, !anyNA(coef(baseline)))
+```
+
+## Lasso logit
+
+The penalized logit uses `glmnet` with \(\alpha = 1\). `x_train` is the model matrix of the formula in the chunk, with the intercept column dropped. That formula was written before `cv.glmnet` ran. The candidate columns are three groups. The first group is the main effects: centered age, duration, campaign, previous, the client factors, and the five macroeconomic indicators. The second group is every product of two of those main effects. In the formula, that expansion is the `^2` operator on the sum of the main effects. The operator names every pair. A square of one column is a separate expression, written with `I()`. A product of three predictors is a further expansion, and this formula stops at pairs. The third group is the square of centered age and the square of duration. A straight line in age forces one change in log-odds per year, and a straight line in duration forces one change in log-odds per second. Each square lets that change depend on the level of the variable. The penalty can set either square to zero.
+
+`model.matrix` can expand only the columns the formula names, and the penalty can shrink only the columns the matrix contains. Setting a coefficient to zero is a statement about a column that was offered. This memo has no plot that sets a pairwise product to zero before the fit. The training correlation of the five indicators describes how those indicators move together across the 2008–2010 regimes. That correlation does not identify which client-by-client product is absent, so every two-way product from the formula enters the matrix. A product of three predictors stays outside the candidate class. Each extra order multiplies the level counts of the factors, and an empty cell has no column for the penalty to estimate.
+
+Some expanded columns are constant on the training sample. A constant column has no training standard deviation, and `glmnet` standardizes a column before penalizing it, so those columns are dropped. The validation matrix keeps the remaining names in the same order. `previous == 0` on the same rows as `poutcome == "nonexistent"`, and `nonexistent` is the reference level, so the expansion has no `previous` product with that reference. `previous` still varies inside `failure` and inside `success`. Those two products stay when their training variance is positive.
+
+The penalty is chosen by 10-fold cross-validation of the area under the ROC curve on the training sample. The seed is 6372 and applies to the fold assignment. `lambda.min` maximizes that cross-validated area. The scored probabilities use the penalized coefficients at `lambda.min`. `glmnet` standardizes columns before penalizing them. The coefficients are not maximum-likelihood estimates, and the fit does not supply Wald intervals.
+
+```{r lasso, fig.width=8, fig.height=4.5}
+# ^2 expands every main effect and every product of two main effects.
+# I(age_c^2) and I(duration^2) sit outside that expansion, so they are
+# not crossed with the other predictors. A three-way product is not named.
+x_train_raw <- model.matrix(
+  ~ (age_c + duration + campaign + previous +
+      job + marital + education + housing + loan + contact +
+      month + day_of_week + poutcome +
+      emp.var.rate + cons.price.idx + cons.conf.idx + euribor3m + nr.employed)^2 +
+    I(age_c^2) + I(duration^2),
+  data = train
+)[, -1, drop = FALSE]
+x_valid_raw <- model.matrix(
+  ~ (age_c + duration + campaign + previous +
+      job + marital + education + housing + loan + contact +
+      month + day_of_week + poutcome +
+      emp.var.rate + cons.price.idx + cons.conf.idx + euribor3m + nr.employed)^2 +
+    I(age_c^2) + I(duration^2),
+  data = valid
+)[, -1, drop = FALSE]
+train_sd <- apply(x_train_raw, 2, stats::sd)
+keep_col <- colnames(x_train_raw)[is.finite(train_sd) & train_sd > 0]
+keep_col <- intersect(keep_col, colnames(x_valid_raw))
+n_dropped_const <- ncol(x_train_raw) - length(keep_col)
+# Factor-product columns are mostly zeros. The sparse matrix stores the
+# nonzero entries. The columns are the model.matrix columns that remain.
+x_train <- Matrix::Matrix(x_train_raw[, keep_col, drop = FALSE], sparse = TRUE)
+x_valid <- Matrix::Matrix(x_valid_raw[, keep_col, drop = FALSE], sparse = TRUE)
+rm(x_train_raw, x_valid_raw)
+stopifnot(
+  identical(colnames(x_train), colnames(x_valid)),
+  !anyNA(x_train),
+  !anyNA(x_valid),
+  "I(age_c^2)" %in% colnames(x_train),
+  "I(duration^2)" %in% colnames(x_train)
+)
+
+set.seed(6372)
+cv_lasso <- cv.glmnet(
+  x_train,
+  as.integer(train$subscribe == "yes"),
+  family = "binomial",
+  alpha = 1,
+  nfolds = 10,
+  type.measure = "auc",
+  standardize = TRUE
+)
+plot(cv_lasso)
+
+beta_min <- as.matrix(coef(cv_lasso, s = "lambda.min"))
+lasso_terms <- tibble(
+  term = rownames(beta_min),
+  coefficient = beta_min[, 1]
+)
+lasso_terms <- lasso_terms %>%
+  filter(term != "(Intercept)") %>%
+  mutate(
+    role = factor(
+      term_role(term),
+      levels = c("Main effect", "Square", "Two-way product")
+    ),
+    kept = coefficient != 0
+  )
+role_table <- lasso_terms %>%
+  group_by(role, .drop = FALSE) %>%
+  summarise(offered = n(), kept = sum(kept), .groups = "drop")
+kable(role_table)
+zero_main <- lasso_terms %>%
+  filter(role != "Two-way product", !kept) %>%
+  select(term, role)
+if (nrow(zero_main) > 0) kable(zero_main)
+
+n_slopes <- nrow(lasso_terms)
+n_kept_min <- sum(lasso_terms$kept)
+n_product <- sum(lasso_terms$role == "Two-way product")
+n_kept_products <- sum(lasso_terms$role == "Two-way product" & lasso_terms$kept)
+n_squares <- sum(lasso_terms$role == "Square")
+age_square_zero <- any(lasso_terms$term == "I(age_c^2)" & !lasso_terms$kept)
+duration_square_zero <- any(lasso_terms$term == "I(duration^2)" & !lasso_terms$kept)
+stopifnot(n_product > 0, n_squares == 2)
+```
+
+`lambda.min` is `r signif(cv_lasso$lambda.min, 3)`. The mean cross-validated AUC at `lambda.min` is `r num(max(cv_lasso$cvm), 3)`. That figure is an out-of-fold training estimate. `r n_dropped_const` constant columns were removed before the fit. The penalty is then offered `r n_slopes` slopes and keeps `r n_kept_min`. Those slopes include `r n_product` two-way products, of which `r n_kept_products` stay nonzero, and `r n_squares` squares. The age-square column is `r if (age_square_zero) "zero" else "retained"`. The duration-square column is `r if (duration_square_zero) "zero" else "retained"`. A retained column can carry a very small penalized coefficient. Retention means the coefficient is not zero at `lambda.min`. A two-way cell with few training contacts can still be nonzero. The validation area below is the check on that flexibility. A product coefficient is on the original scale of its column. A product that contains duration is a change per second, and a product of two factors is a contrast of two cells, so those coefficients are not comparable as magnitudes.
+
+## Principal components plus the same lasso
+
+The second penalized logit uses the same penalty, the same seed, the same squares, and the same client columns. The five macroeconomic indicators are replaced by `pc1`, `pc2`, and `pc3`, including inside the two-way products. A product of a client column with a score is in the matrix. A product of two scores is in the matrix. Month remains in the design. Month and the scores share the 2008–2010 calendar, and the penalty can set either term to zero.
+
+```{r lasso-pca, fig.width=8, fig.height=4.5}
+# Same ^2 expansion as x_train, with the five indicators replaced by the three scores.
+x_train_pc_raw <- model.matrix(
+  ~ (age_c + duration + campaign + previous +
+      job + marital + education + housing + loan + contact +
+      month + day_of_week + poutcome +
+      pc1 + pc2 + pc3)^2 +
+    I(age_c^2) + I(duration^2),
+  data = train
+)[, -1, drop = FALSE]
+x_valid_pc_raw <- model.matrix(
+  ~ (age_c + duration + campaign + previous +
+      job + marital + education + housing + loan + contact +
+      month + day_of_week + poutcome +
+      pc1 + pc2 + pc3)^2 +
+    I(age_c^2) + I(duration^2),
+  data = valid
+)[, -1, drop = FALSE]
+train_sd_pc <- apply(x_train_pc_raw, 2, stats::sd)
+keep_col_pc <- colnames(x_train_pc_raw)[is.finite(train_sd_pc) & train_sd_pc > 0]
+keep_col_pc <- intersect(keep_col_pc, colnames(x_valid_pc_raw))
+n_dropped_const_pc <- ncol(x_train_pc_raw) - length(keep_col_pc)
+x_train_pc <- Matrix::Matrix(x_train_pc_raw[, keep_col_pc, drop = FALSE], sparse = TRUE)
+x_valid_pc <- Matrix::Matrix(x_valid_pc_raw[, keep_col_pc, drop = FALSE], sparse = TRUE)
+rm(x_train_pc_raw, x_valid_pc_raw)
+stopifnot(
+  identical(colnames(x_train_pc), colnames(x_valid_pc)),
+  !anyNA(x_train_pc),
+  !anyNA(x_valid_pc),
+  "I(age_c^2)" %in% colnames(x_train_pc),
+  "I(duration^2)" %in% colnames(x_train_pc)
+)
+
+set.seed(6372)
+cv_lasso_pc <- cv.glmnet(
+  x_train_pc,
+  as.integer(train$subscribe == "yes"),
+  family = "binomial",
+  alpha = 1,
+  nfolds = 10,
+  type.measure = "auc",
+  standardize = TRUE
+)
+plot(cv_lasso_pc)
+
+beta_pc <- as.matrix(coef(cv_lasso_pc, s = "lambda.min"))
+lasso_pc_terms <- tibble(
+  term = rownames(beta_pc),
+  coefficient = beta_pc[, 1]
+)
+lasso_pc_terms <- lasso_pc_terms %>%
+  filter(term != "(Intercept)") %>%
+  mutate(
+    role = factor(
+      term_role(term),
+      levels = c("Main effect", "Square", "Two-way product")
+    ),
+    kept = coefficient != 0
+  )
+role_table_pc <- lasso_pc_terms %>%
+  group_by(role, .drop = FALSE) %>%
+  summarise(offered = n(), kept = sum(kept), .groups = "drop")
+kable(role_table_pc)
+zero_main_pc <- lasso_pc_terms %>%
+  filter(role != "Two-way product", !kept) %>%
+  select(term, role)
+if (nrow(zero_main_pc) > 0) kable(zero_main_pc)
+
+n_slopes_pc <- nrow(lasso_pc_terms)
+n_kept_pc <- sum(lasso_pc_terms$kept)
+n_product_pc <- sum(lasso_pc_terms$role == "Two-way product")
+n_kept_products_pc <- sum(lasso_pc_terms$role == "Two-way product" & lasso_pc_terms$kept)
+n_squares_pc <- sum(lasso_pc_terms$role == "Square")
+age_square_zero_pc <- any(lasso_pc_terms$term == "I(age_c^2)" & !lasso_pc_terms$kept)
+duration_square_zero_pc <- any(lasso_pc_terms$term == "I(duration^2)" & !lasso_pc_terms$kept)
+stopifnot(n_product_pc > 0, n_squares_pc == 2)
+```
+
+`lambda.min` for the score design is `r signif(cv_lasso_pc$lambda.min, 3)`. The mean cross-validated AUC at that penalty is `r num(max(cv_lasso_pc$cvm), 3)`, again an out-of-fold training estimate. `r n_dropped_const_pc` constant columns were removed before the fit. The penalty is then offered `r n_slopes_pc` slopes and keeps `r n_kept_pc`. Those slopes include `r n_product_pc` two-way products, of which `r n_kept_products_pc` stay nonzero, and `r n_squares_pc` squares. The age-square column is `r if (age_square_zero_pc) "zero" else "retained"`. The duration-square column is `r if (duration_square_zero_pc) "zero" else "retained"`.
+
+## Quadratic discriminant analysis
+
+Quadratic discriminant analysis models the nine numeric columns as multivariate normal inside each class, with a separate covariance for subscribers and for non-subscribers. The nine columns are age, duration, campaign, previous, and the five macroeconomic indicators. Each column is standardized with the training mean and the training standard deviation, so a column recorded in seconds does not dominate a column recorded as an index. The principal-component scores are not among the nine. The factors stay in the logits.
+
+The Unit 9 check is a scatter of two of those columns with a density contour on each class (`geom_point` plus `geom_density2d`). A class that meets the normal assumption draws one ellipse. Linear discriminant analysis would need the two ellipses to share an orientation and a spread. Quadratic discriminant analysis allows the ellipses to differ. A stripe, a pile of separate blobs, or a point mass is not an ellipse in either class.
+
+```{r qda, fig.width=8, fig.height=5}
+# MASS is loaded here, after the lasso chunks. Loading it earlier masks dplyr::select.
+library(MASS)
+skewness <- function(x) mean((x - mean(x))^3) / stats::sd(x)^3
+
+disc_names <- c(
+  "age", "duration", "campaign", "previous",
+  "emp.var.rate", "cons.price.idx", "cons.conf.idx", "euribor3m", "nr.employed"
+)
+for (nm in disc_names) {
+  mu <- mean(train[[nm]])
+  s <- stats::sd(train[[nm]])
+  train[[paste0(nm, "_s")]] <- (train[[nm]] - mu) / s
+  valid[[paste0(nm, "_s")]] <- (valid[[nm]] - mu) / s
+}
+scaled_disc <- paste0(disc_names, "_s")
+stopifnot(!anyNA(train[scaled_disc]), !anyNA(valid[scaled_disc]))
+
+assumption_rows <- lapply(disc_names, function(column) {
+  x <- train[[column]]
+  g <- split(x, train$subscribe)
+  tibble(
+    predictor = column,
+    skewness = skewness(x),
+    sd_no = stats::sd(g$no),
+    sd_yes = stats::sd(g$yes),
+    sd_ratio_yes_to_no = stats::sd(g$yes) / stats::sd(g$no)
+  )
+})
+assumption_table <- bind_rows(assumption_rows)
+kable(assumption_table, digits = 3)
+
+cov_no <- cov(train[train$subscribe == "no", scaled_disc])
+cov_yes <- cov(train[train$subscribe == "yes", scaled_disc])
+det_ratio <- det(cov_yes) / det(cov_no)
+kappa_no <- kappa(cov_no, exact = TRUE)
+kappa_yes <- kappa(cov_yes, exact = TRUE)
+
+# Contours use every training contact. The points are 4,000 training rows,
+# so the contour lines are not covered. Unit 9 drew every point because
+# those simulated samples had 800 rows.
+set.seed(6372)
+contour_points <- train[sample(nrow(train), 4000), ]
+
+ggplot(train, aes(duration_s, nr.employed_s, colour = subscribe)) +
+  geom_point(data = contour_points, size = 0.3) +
+  geom_density2d() +
+  scale_color_manual(values = subscription_colors) +
+  labs(
+    title = "Duration and the employee count",
+    subtitle = "Training contacts. Both columns are in the quadratic discriminant fit.",
+    x = "Standardized duration",
+    y = "Standardized employee count",
+    colour = "Subscribed"
+  ) +
+  theme_bank()
+
+ggplot(train, aes(duration_s, nr.employed_s, colour = subscribe)) +
+  geom_point(data = contour_points, size = 0.3) +
+  geom_density2d() +
+  facet_wrap(~ subscribe) +
+  scale_color_manual(values = subscription_colors) +
+  labs(
+    title = "Duration and the employee count, within class",
+    subtitle = "Each panel is one class. A normal class would be one ellipse.",
+    x = "Standardized duration",
+    y = "Standardized employee count",
+    colour = "Subscribed"
+  ) +
+  theme_bank()
+
+ggplot(train, aes(euribor3m_s, nr.employed_s, colour = subscribe)) +
+  geom_point(data = contour_points, size = 0.3) +
+  geom_density2d() +
+  scale_color_manual(values = subscription_colors) +
+  labs(
+    title = "Euribor and the employee count",
+    subtitle = "Training contacts. These two indicators enter the discriminant fit as themselves.",
+    x = "Standardized Euribor",
+    y = "Standardized employee count",
+    colour = "Subscribed"
+  ) +
+  theme_bank()
+
+ggplot(train, aes(previous_s, duration_s, colour = subscribe)) +
+  geom_point(data = contour_points, size = 0.3) +
+  geom_density2d() +
+  scale_color_manual(values = subscription_colors) +
+  labs(
+    title = "Prior contacts and duration",
+    subtitle = "Training contacts. The vertical strip is previous equal to zero.",
+    x = "Standardized previous",
+    y = "Standardized duration",
+    colour = "Subscribed"
+  ) +
+  theme_bank()
+
+ggplot(train, aes(duration_s, age_s, colour = subscribe)) +
+  geom_point(data = contour_points, size = 0.3) +
+  geom_density2d() +
+  scale_color_manual(values = subscription_colors) +
+  labs(
+    title = "Duration and age",
+    subtitle = "Training contacts. Both columns are in the quadratic discriminant fit.",
+    x = "Standardized duration",
+    y = "Standardized age",
+    colour = "Subscribed"
+  ) +
+  theme_bank()
+
+ggplot(train, aes(duration_s, campaign_s, colour = subscribe)) +
+  geom_point(data = contour_points, size = 0.3) +
+  geom_density2d() +
+  scale_color_manual(values = subscription_colors) +
+  labs(
+    title = "Duration and campaign count",
+    subtitle = "Training contacts. Campaign is a count, so the cloud stacks in horizontal steps.",
+    x = "Standardized duration",
+    y = "Standardized campaign",
+    colour = "Subscribed"
+  ) +
+  theme_bank()
+
+qda_fit <- qda(
+  subscribe ~ age_s + duration_s + campaign_s + previous_s +
+    emp.var.rate_s + cons.price.idx_s + cons.conf.idx_s +
+    euribor3m_s + nr.employed_s,
+  data = train
+)
+stopifnot(inherits(qda_fit, "qda"))
+qda_check <- predict(qda_fit, newdata = valid)$posterior
+stopifnot(
+  "yes" %in% colnames(qda_check),
+  !anyNA(qda_check),
+  nrow(qda_check) == nrow(valid)
+)
+```
+
+Nine standardized columns have 36 unique pairs. The panels above are the pairs that carry the main failures: duration against the employee count, Euribor against the employee count, prior contacts against duration, duration against age, and duration against the campaign count. The matrix below is every pair, with the Unit 9 density contour in the lower triangle and the marginal density on the diagonal. A plane cannot show the nine-dimensional density. The matrix is the complete set of bivariate margins. A multivariate normal class would put one ellipse in every lower panel. An elliptical pair does not repair a different pair that is a stripe or a point mass.
+
+```{r qda-pairs, fig.width=12, fig.height=12}
+# GGally::ggpairs is the Unit 13 scatterplot matrix.
+# lower = "density" is geom_density2d, the Unit 9 contour, on each pair.
+# The 4,000-row sample is contour_points. The single-pair figures above
+# still compute the contour from every training contact.
+library(GGally)
+ggpairs(
+  contour_points,
+  columns = scaled_disc,
+  mapping = aes(colour = subscribe),
+  upper = list(continuous = wrap("cor", size = 2.2)),
+  lower = list(continuous = wrap("density")),
+  diag = list(continuous = wrap("densityDiag", alpha = 0.4)),
+  progress = FALSE
+)
+```
+
+Duration against the employee count is a set of horizontal bands. The employee count is constant on a macro profile that many contacts share. The non-subscriber contours pile up at short calls. The subscriber contours stretch farther along duration. The two shapes differ, so one shared covariance is the weaker description of the pair. Neither shape is a single ellipse.
+
+Euribor against the employee count is a small set of repeated profiles. The training correlation of those two indicators is already in the principal-component section. Inside the discriminant fit the same repetition makes the within-class covariance ill-conditioned. The condition number of the non-subscriber covariance is `r num(kappa_no, 1)`, and the subscriber condition number is `r num(kappa_yes, 1)`. The principal-component logit is the classifier that replaces the five indicators with scores. This fit keeps the indicators.
+
+Prior contacts against duration are a vertical strip at `previous = 0`, which is `r num(mean(train$previous == 0), 3)` of the training contacts. A bivariate normal distribution does not put most of its probability on one line. `geom_density2d` has little contour to draw there. The strip is the assumption check.
+
+Duration against age is a flat pile of short calls for non-subscribers. The subscriber contour spreads farther along duration and keeps a long right tail. That tail is not an ellipse.
+
+Duration against the campaign count is a stack of horizontal lines. The count starts at one, and most contacts sit on the first few attempts. Subscribers extend toward longer calls at those small counts. A bivariate normal class would draw one ellipse.
+
+The generalized variance is the determinant of the within-class covariance of the nine standardized columns. The subscriber determinant divided by the non-subscriber determinant is `r num(det_ratio, 1)`. That ratio is why the fit uses two covariances. The contours say that two covariances still do not produce a normal cloud in either class. The assumption is not repaired. The factors stay out of this fit. The scores stay out of this fit.
+
+## Classification tree
+
+The classification tree is the nonparametric classifier in this comparison. The fit is `tree` at the default control stated above: `mincut = 5`, `minsize = 10`, and `mindev = 0.01`. The formula names age, duration, campaign, previous, the client factors, and the five macroeconomic indicators. Duration is one of those columns. The formula contains no square and no written product. A split on one predictor followed by a split on another predictor is the interaction the tree can represent. The principal-component scores are omitted from the tree. Each macroeconomic indicator stays available as its own split.
+
+```{r tree-fit, fig.width=11, fig.height=7}
+class_tree <- tree(
+  subscribe ~ age + duration + campaign + previous +
+    job + marital + education + housing + loan + contact +
+    month + day_of_week + poutcome +
+    emp.var.rate + cons.price.idx + cons.conf.idx + euribor3m + nr.employed,
+  data = train
+)
+stopifnot(inherits(class_tree, "tree"))
+class_tree
+# pretty = 0 prints each factor level by name. The default prints an abbreviation.
+plot(class_tree)
+text(class_tree, pretty = 0, cex = 0.8)
+tree_summary <- summary(class_tree)
+tree_size <- tree_summary$size
+tree_vars <- as.character(tree_summary$used)
+tree_check <- predict(class_tree, newdata = valid, type = "vector")
+stopifnot(
+  identical(colnames(tree_check), c("no", "yes")),
+  !anyNA(tree_check),
+  nrow(tree_check) == nrow(valid)
+)
+```
+
+The fitted tree has `r tree_size` terminal nodes. The variables used in a split are `r paste(tree_vars, collapse = ", ")`. On this training sample, `mindev = 0.01` keeps a split only when the split reduces the root multinomial deviance by at least 1 percent. The Unit 2 and Unit 3 scripts use that default. The validation area does not choose the number of nodes.
+
+Each printed node reports the training count, the multinomial deviance, the majority class, and the two class proportions. The majority class is the class whose training proportion is at least one half. The validation rates use the subscription proportion in the node and the training Youden cutoff on that proportion. A node proportion takes one distinct value per terminal node, so the tree contributes `r tree_size` distinct scores to its ROC curve. That score is a training proportion inside the node. A logistic probability and a quadratic-discriminant posterior are different scores, and each model has its own Youden cutoff.
+
+## Threshold and metric definitions
+
+Sensitivity is the proportion of validation subscribers placed on the contact list. Specificity is the proportion of validation non-subscribers left off that list. The positive predictive value is the subscription proportion among validation contacts on the list. The negative predictive value is the non-subscription proportion among validation contacts left off the list. Prevalence is the validation subscription proportion, and that column is the same number on every row.
+
+The ranking metric is the area under the ROC curve. That area summarizes discrimination over every cutoff. The cutoff for the confusion-matrix rates is the training Youden cutoff. The comments on `youden_cutoff()` give the index, \(J(c) = \text{sensitivity}(c) + \text{specificity}(c) - 1\), and the reason a fixed cutoff of 0.5 is a poor match to a subscription proportion near `r num(p_valid, 2)`. Unit 12's caveat stands: this cutoff does not use the prevalence, and the file has no euro cost from which to build a Bayes cutoff. Validation labels do not choose the cutoff.
+
+The subscription proportion is near `r num(p_valid, 2)`, so equal weights on sensitivity and specificity are not equal counts of errors. The positive predictive value is the yield of a contact slot and is the rate to watch beside the area. The negative predictive value stays high for a rare event whenever the rule does not select almost everyone. The tree score is the training subscription proportion in a terminal node, and its Youden cutoff is a threshold on that score. A quadratic-discriminant cutoff is a posterior probability under two within-class covariances, and its Youden cutoff is a threshold on that posterior.
+
+## Validation results
+
+Each area is the validation area under the ROC curve, with a DeLong 95 percent confidence interval. The rates use the training Youden cutoff. Both lasso rows use penalized probabilities at `lambda.min`. The quadratic discriminant row uses the posterior probability of subscription. The tree row uses the terminal-node subscription proportion.
+
+```{r validation, fig.width=8, fig.height=5.5}
+train_prob <- list(
+  Baseline = fitted(baseline),
+  Lasso = as.numeric(predict(cv_lasso, x_train, s = "lambda.min", type = "response")),
+  "PCA lasso" = as.numeric(predict(cv_lasso_pc, x_train_pc, s = "lambda.min", type = "response")),
+  QDA = predict(qda_fit, newdata = train)$posterior[, "yes"],
+  Tree = predict(class_tree, newdata = train, type = "vector")[, "yes"]
+)
+valid_prob <- list(
+  Baseline = predict(baseline, valid, type = "response"),
+  Lasso = as.numeric(predict(cv_lasso, x_valid, s = "lambda.min", type = "response")),
+  "PCA lasso" = as.numeric(predict(cv_lasso_pc, x_valid_pc, s = "lambda.min", type = "response")),
+  QDA = predict(qda_fit, newdata = valid)$posterior[, "yes"],
+  Tree = predict(class_tree, newdata = valid, type = "vector")[, "yes"]
+)
+
+score_table <- bind_rows(lapply(names(valid_prob), function(model_name) {
+  score_split(model_name, train_prob[[model_name]], valid_prob[[model_name]])
+}))
+kable(
+  score_table %>%
+    dplyr::select(model, threshold, sensitivity, specificity, prevalence, ppv, npv, auroc, auroc_low, auroc_high),
+  digits = 3
+)
+kable(
+  score_table %>% dplyr::select(model, threshold, tp, fp, fn, tn),
+  digits = 3
+)
+
+roc_frame <- bind_rows(lapply(names(valid_prob), function(model_name) {
+  roc_obj <- pROC::roc(
+    valid$subscribe, valid_prob[[model_name]],
+    levels = c("no", "yes"), direction = "<", quiet = TRUE
+  )
+  tibble(
+    model = model_name,
+    fpr = 1 - roc_obj$specificities,
+    tpr = roc_obj$sensitivities
+  )
+}))
+roc_colors <- c(
+  Baseline = "#64748B",
+  Lasso = "#E07A5F",
+  "PCA lasso" = "#298C81",
+  QDA = "#5B8DB8",
+  Tree = "#253746"
+)
+ggplot(roc_frame, aes(fpr, tpr, color = model)) +
+  geom_abline(slope = 1, intercept = 0, linewidth = 0.3, color = "#94A3B8") +
+  geom_path(linewidth = 0.8) +
+  scale_color_manual(values = roc_colors) +
+  coord_equal() +
+  labs(
+    title = "Validation ROC curves",
+    subtitle = paste0("Validation contacts, n = ", nrow(valid), ". The diagonal is an uninformative ranking."),
+    x = "False positive rate (1 - specificity)",
+    y = "True positive rate (sensitivity)",
+    color = NULL
+  ) +
+  theme_bank()
+
+roc_of <- function(model_name) {
+  pROC::roc(
+    valid$subscribe, valid_prob[[model_name]],
+    levels = c("no", "yes"), direction = "<", quiet = TRUE
+  )
+}
+p_pca_vs_lasso <- pROC::roc.test(
+  roc_of("PCA lasso"), roc_of("Lasso"),
+  paired = TRUE, method = "delong"
+)$p.value
+
+lasso_row <- score_table %>% dplyr::filter(model == "Lasso")
+pca_row <- score_table %>% dplyr::filter(model == "PCA lasso")
+qda_row <- score_table %>% dplyr::filter(model == "QDA")
+tree_row <- score_table %>% dplyr::filter(model == "Tree")
+base_row <- score_table %>% dplyr::filter(model == "Baseline")
+
+logit_name <- if (p_pca_vs_lasso > 0.05 || pca_row$auroc >= lasso_row$auroc) {
+  "PCA lasso"
+} else {
+  "Lasso"
+}
+logit_auroc <- if (logit_name == "PCA lasso") pca_row$auroc else lasso_row$auroc
+p_qda_vs_logit <- pROC::roc.test(
+  roc_of("QDA"), roc_of(logit_name),
+  paired = TRUE, method = "delong"
+)$p.value
+p_tree_vs_logit <- pROC::roc.test(
+  roc_of("Tree"), roc_of(logit_name),
+  paired = TRUE, method = "delong"
+)$p.value
+p_qda_vs_tree <- pROC::roc.test(
+  roc_of("QDA"), roc_of("Tree"),
+  paired = TRUE, method = "delong"
+)$p.value
+qda_beats <- qda_row$auroc > logit_auroc && p_qda_vs_logit <= 0.05
+tree_beats <- tree_row$auroc > logit_auroc && p_tree_vs_logit <= 0.05
+deploy_name <- if (qda_beats && tree_beats) {
+  if (qda_row$auroc >= tree_row$auroc) "QDA" else "Tree"
+} else if (qda_beats) {
+  "QDA"
+} else if (tree_beats) {
+  "Tree"
+} else {
+  logit_name
+}
+deploy_row <- score_table %>% dplyr::filter(model == deploy_name)
+p_vs_base <- pROC::roc.test(
+  roc_of(deploy_name), roc_of("Baseline"),
+  paired = TRUE, method = "delong"
+)$p.value
+```
+
+The baseline area is `r num(base_row$auroc, 3)` (DeLong 95 percent confidence interval `r num(base_row$auroc_low, 3)` to `r num(base_row$auroc_high, 3)`). The lasso area is `r num(lasso_row$auroc, 3)` (interval `r num(lasso_row$auroc_low, 3)` to `r num(lasso_row$auroc_high, 3)`). The principal-component lasso area is `r num(pca_row$auroc, 3)` (interval `r num(pca_row$auroc_low, 3)` to `r num(pca_row$auroc_high, 3)`). The quadratic discriminant area is `r num(qda_row$auroc, 3)` (interval `r num(qda_row$auroc_low, 3)` to `r num(qda_row$auroc_high, 3)`). The classification tree area is `r num(tree_row$auroc, 3)` (interval `r num(tree_row$auroc_low, 3)` to `r num(tree_row$auroc_high, 3)`). The paired DeLong test of the two penalized logits has p-value `r format.pval(p_pca_vs_lasso, digits = 3, eps = 0.0001)`.
+
+## Recommendation
+
+The deployed classifier is the `r deploy_name` model. Its validation area is `r num(deploy_row$auroc, 3)` (DeLong 95 percent confidence interval `r num(deploy_row$auroc_low, 3)` to `r num(deploy_row$auroc_high, 3)`) on `r nrow(valid)` contacts. The paired DeLong test against the baseline has p-value `r format.pval(p_vs_base, digits = 3, eps = 0.0001)`.
+
+`r if (p_pca_vs_lasso > 0.05) "The two penalized logits are not separated. The logistic classifier uses the three scores, because the employment-variation rate, Euribor, and the employee count are one regime." else if (pca_row$auroc >= lasso_row$auroc) "The paired test separates the two penalized logits, and the principal-component lasso has the higher area." else "The paired test separates the two penalized logits, and the lasso on the five indicators has the higher area."`
+
+`r if (deploy_name == "QDA") "Quadratic discriminant analysis is separated from that logistic classifier and has the higher area, so the deployed classifier is the quadratic discriminant analysis." else paste0("Quadratic discriminant analysis is not the deployed classifier. Its paired DeLong test against ", logit_name, " has p-value ", format.pval(p_qda_vs_logit, digits = 3, eps = 0.0001), ".")`
+
+`r if (deploy_name == "Tree") "The classification tree is separated from that logistic classifier and has the higher area, so the deployed classifier is the tree." else paste0("The classification tree is not the deployed classifier. Its paired DeLong test against ", logit_name, " has p-value ", format.pval(p_tree_vs_logit, digits = 3, eps = 0.0001), ".")`
+
+At the training Youden cutoff `r num(deploy_row$threshold, 3)`, the deployed rule has sensitivity `r num(deploy_row$sensitivity, 3)`, specificity `r num(deploy_row$specificity, 3)`, positive predictive value `r num(deploy_row$ppv, 3)`, and negative predictive value `r num(deploy_row$npv, 3)`. The contact list at that cutoff contains `r deploy_row$tp` subscribers and `r deploy_row$fp` non-subscribers. The positive predictive value is `r num(deploy_row$ppv / deploy_row$prevalence, 2)` times the validation prevalence of `r num(deploy_row$prevalence, 3)`.
+
+The same `r nrow(valid)` rows produce every area, so the maximum among five areas is a selected estimate. The penalty, the number of components, and the Youden cutoffs were fixed from the training sample. The component count uses the 90 percent variance rule. The discriminant fit uses the nine standardized numeric columns and two covariances. The tree uses the default control from `tree.control`. A classifier other than the chosen logit is deployed when its validation area is higher and the paired DeLong test against that logit has p-value at most 0.05. When two classifiers meet that rule, the higher area is deployed.
+
+The scope is a completed contact drawn from the same joint distribution as this extract after the duplicate copies are removed. A later business cycle, with Euribor or employment outside the training range, is outside that scope, and the component directions would be an extrapolation. The file has no client identifier, so two contacts with one person can fall on opposite sides of the split. `balance` is not in this extract. A rule that needs average yearly balance is the Objective 1 equation on `bank-full.csv`, scored on `bank.csv`.

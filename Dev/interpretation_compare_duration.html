@@ -11,7 +11,7 @@
 
 <meta name="author" content="Aaron Powell" />
 
-<meta name="date" content="2026-12-02" />
+<meta name="date" content="2026-12-04" />
 
 <title>Comparing the two interpretation equations</title>
 
@@ -1571,24 +1571,27 @@ border-radius: 0px;
 equations</h1>
 <h3 class="subtitle">MSDS 6372: Jacob Turner</h3>
 <h4 class="author">Aaron Powell</h4>
-<h4 class="date">2026-12-02</h4>
+<h4 class="date">2026-12-04</h4>
 
 </div>
 
 
-<p>This file places the two interpretation equations on the same
-figures. <code>interpretation.Rmd</code> fits the pre-call equation.
-<code>interpretation_duration.Rmd</code> fits that equation with
-<code>duration</code> added. Both fits use the training contacts. The
-validation file stays out of the fits.</p>
-<p>Call duration is the length of the last contact, in seconds. The
-pre-call equation omits <code>duration</code>. The completed-call
-equation includes <code>duration</code>. Call duration is known when the
-call ends. Moro, Laureano and Cortez (2011) rank call duration as the
-strongest input. They state that their predictive model cannot choose
-whom to contact, because some inputs are known only during the call. The
-literature review records a logistic AUC of 0.793 without call duration
-on <code>bank-additional-full</code> (Kawasaki and Ueki, 2015) and a
+<p>This file compares two interpretation equations derived from
+penalized regression. One equation excluding <code>duration</code> for
+pre-call screening and one completed-call equation including
+<code>duration</code>. <code>interpretation.Rmd</code> fits the pre-call
+equation. <code>interpretation_duration.Rmd</code> fits that equation
+with <code>duration</code> added. Both fits use
+<code>bank-full.csv</code> screened for missing values, inconsistent
+coding and duplicates then the validation sample <code>bank.csv</code>
+was excluded from the training contacts.</p>
+<p>Call duration is the length of the last contact, kept in seconds for
+quick interpretation. Call duration is known when the call ends. Moro,
+Laureano and Cortez (2011) rank call duration as the strongest input.
+They state that their predictive model cannot choose whom to contact,
+because some inputs are known only during the call. The literature
+review records a logistic AUC of 0.793 without call duration on
+<code>bank-additional-full</code> (Kawasaki and Ueki, 2015) and a
 logistic AUC of 0.91 with call duration on <code>bank-full</code>
 (Hegselmann et al., 2023). Those two values come from different
 extracts. The figures below hold the extract and the other terms
@@ -1599,6 +1602,7 @@ source(&quot;project_theme.r&quot;)
 
 mode_level &lt;- function(x) names(which.max(table(x)))
 
+# Helper for charts
 band &lt;- function(fit, newdata) {
   pred &lt;- predict(fit, newdata = newdata, type = &quot;link&quot;, se.fit = TRUE)
   z &lt;- qnorm(0.975)
@@ -1609,6 +1613,7 @@ band &lt;- function(fit, newdata) {
   )
 }
 
+# Helper for comparing odds ratios in tabular form
 wald_or &lt;- function(fit, term, scale = 1) {
   estimate &lt;- unname(coef(fit)[[term]] * scale)
   standard_error &lt;- unname(sqrt(vcov(fit)[term, term]) * scale)
@@ -1619,6 +1624,7 @@ wald_or &lt;- function(fit, term, scale = 1) {
   )
 }
 
+# Helper comparing contrasts in tabular form
 one_contrast &lt;- function(fit, model, term, label, scale = 1) {
   wald_or(fit, term, scale) %&gt;% mutate(model = model, contrast = label)
 }
@@ -1628,21 +1634,25 @@ model_colors &lt;- c(&quot;Pre-call&quot; = &quot;#298C81&quot;, &quot;Completed
 <h2>Sample and coding</h2>
 <p>The training sample is the complement of <code>bank.csv</code> inside
 <code>bank-full.csv</code>. The coding matches the two interpretation
-files. <code>age_c</code> is age minus the training mean. Factor
-references are the modal training level, except housing and personal
-loan, which use <code>no</code>, and previous outcome, which uses
-<code>unknown</code>.</p>
+files. <code>age_c</code> is age minus the training mean. Model
+references for comparison are the most common value, except housing and
+personal loan, which use <code>no</code>, and previous outcome, which
+uses <code>unknown</code>.</p>
 <pre class="r"><code>bank &lt;- read.csv(&quot;../Data/bank-full.csv&quot;, sep = &quot;;&quot;)
 bank &lt;- bank %&gt;%
   mutate(subscribe = factor(ifelse(y == &quot;yes&quot;, &quot;yes&quot;, &quot;no&quot;), levels = c(&quot;no&quot;, &quot;yes&quot;)))
 valid_raw &lt;- read.csv(&quot;../Data/bank.csv&quot;, sep = &quot;;&quot;)
+# Remove bank.csv from bank-full.csv
 train &lt;- anti_join(bank, valid_raw, by = names(valid_raw))
 
+# Not scaling for interpretation
 age_center &lt;- mean(train$age)
 month_levels &lt;- c(
   &quot;jan&quot;, &quot;feb&quot;, &quot;mar&quot;, &quot;apr&quot;, &quot;may&quot;, &quot;jun&quot;,
   &quot;jul&quot;, &quot;aug&quot;, &quot;sep&quot;, &quot;oct&quot;, &quot;nov&quot;, &quot;dec&quot;
 )
+
+# Use most common reference
 refs &lt;- list(
   job = mode_level(train$job),
   marital = mode_level(train$marital),
@@ -1650,7 +1660,6 @@ refs &lt;- list(
   contact = mode_level(train$contact),
   month = mode_level(train$month)
 )
-
 train &lt;- train %&gt;%
   mutate(
     job = relevel(factor(job), ref = refs$job),
@@ -1664,6 +1673,7 @@ train &lt;- train %&gt;%
     age_c = age - age_center
   )
 
+# Compare splits
 median_duration &lt;- median(train$duration)
 median_duration_no &lt;- median(train$duration[train$subscribe == &quot;no&quot;])
 median_duration_yes &lt;- median(train$duration[train$subscribe == &quot;yes&quot;])</code></pre>
@@ -1674,12 +1684,27 @@ median call duration is 163.5 seconds. Among contacts with
 <code>subscribe</code> equal to <code>yes</code>, the median call
 duration is 423.5 seconds.</p>
 </div>
-<div id="the-two-equations" class="section level2">
-<h2>The two equations</h2>
+<div id="two-equations" class="section level2">
+<h2>Two equations</h2>
 <p>The pre-call equation is the interpretation equation in
 <code>interpretation.Rmd</code>. The completed-call equation adds
 <code>duration</code>. Age enters as a centered quadratic in both
 equations.</p>
+<p><span class="math display">\[\begin{equation}
+\begin{aligned}
+\log\left(\frac{P(\text{subscribe} = 1)}{1 - P(\text{subscribe} =
+1)}\right) &amp;= \beta_0 + \beta_1 \text{age\_c} + \beta_2
+\text{age\_c}^2 + \boldsymbol{\beta}_3^\top \mathbf{job} +
+\boldsymbol{\beta}_4^\top \mathbf{marital} \\
+&amp;\quad + \boldsymbol{\beta}_5^\top \mathbf{education} + \beta_6
+\text{balance} + \beta_7 \text{housing} + \beta_8 \text{loan} \\
+&amp;\quad + \boldsymbol{\beta}_9^\top \mathbf{contact} +
+\boldsymbol{\beta}_{10}^\top \mathbf{month} + \beta_{11} \text{campaign}
+\\
+&amp;\quad + \beta_{12} \text{previous} + \boldsymbol{\beta}_{13}^\top
+\mathbf{poutcome}
+\end{aligned}
+\end{equation}\]</span></p>
 <pre class="r"><code>precall &lt;- glm(
   subscribe ~ age_c + I(age_c^2) + job + marital + education +
     balance + housing + loan + contact + month +
