@@ -143,7 +143,7 @@ The training sample has `r nrow(train)` contacts. The validation sample has `r n
 train %>%
   select(
     age, job, marital, education, default, balance,
-    housing, loan, contact, day, month, campaign,
+    housing, loan, contact, day, month, duration, campaign,
     pdays, previous, poutcome
   ) %>%
   summary()
