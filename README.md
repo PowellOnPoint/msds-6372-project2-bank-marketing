@@ -44,10 +44,10 @@ A Portuguese bank ran telephone campaigns, from May 2008 through November 2010, 
 | Step | Pipeline stage | Status | Deadline | Notes | 
 |---|---|---|---|---|
 | 1 | Ingest & Tidy | In Progress| Friday, Nov 13, 2026 | Determine train/test split, null/duplicate check, chose dataset, cleaning summary|
-| 2 | Literature Review | Complete | Tuesday, Nov 17, 2026 | Determine theme and expectations, avoid recreating previous work. Added during EDA since Dataset is popular and has several peer reviewed articles |
+| 2 | Literature Review | Complete | Tuesday, Nov 17, 2026 | https://bank-marketing-literature-review-msds-rypg.pages.grok.bot/ |
 | 3 | Exploratory Data Analysis | Complete | Tuesday, Nov 17, 2026 | Practical vs statistical significance of important factors, plots, PCA determination |
-| 4 | Model: Objective 1 | In Progress| Tuesday, Nov 24, 2026 | Additive models. Baseline: one continuous coefficient, one categorical coefficient for Obj 2. Interpretation: more additive terms if necessary, with confidence intervals. AIC determination. |
-| 5 | Model: Objective 2 | In Progress |  Tuesday, Dec 1, 2026 | 4-5 models. Complex logistic regression, LDA, QDA, and one nonparametric model. Validation table, threshold, ROC panel, final recommendation. |
+| 4 | Model: Objective 1 | Complete | Tuesday, Nov 24, 2026 | Additive models. Baseline: one continuous coefficient, one categorical coefficient for Obj 2. Interpretation: more additive terms if necessary, with confidence intervals. AIC determination. |
+| 5 | Model: Objective 2 | Complete |  Tuesday, Dec 1, 2026 | 4-5 models. Complex logistic regression, LDA, QDA, and one nonparametric model. Validation table, threshold, ROC panel, final recommendation. |
 | 6 | Communicate | In Progress | Thursday, Dec 3, 2026. | Finish slides and r summary. Introduction, EDA, additive model, nonadditive model, model comparison, conclusions. |
 | 7 | Submission | Validating | Live presentation Monday, 6 December 2026. |  |
 
