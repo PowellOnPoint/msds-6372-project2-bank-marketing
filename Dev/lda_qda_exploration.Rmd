@@ -13,6 +13,7 @@ output:
 ---
 
 ```{r setup}
+library(tidyverse)
 # Apply custom theme to all ggplots
 source("Dev/project_theme.R")
 theme_set(theme_bank())
@@ -21,6 +22,8 @@ library(ggplot2)
 ## 1. Define the classification objective
 
 Predict whether a contact subscribes to a term deposit using information available before the call. Treat `yes` as the positive class and exclude `duration` only for pre-call screening. For prediction on completed calls, include `duration`. LDA estimates a common within-class covariance matrix, giving a linear decision boundary in the supplied predictors. QDA estimates a covariance matrix for each class, allowing a quadratic boundary.
+
+Check the assumptions on the predictors and consider the impact of outliers.
 
 Consider prevalence when evaluating the models. The response is imbalanced, with only 11.7% of contacts subscribing in the training set. A model that always predicts `no` would achieve 88.3% accuracy, but it would not identify any subscribers.
 
@@ -96,7 +99,8 @@ train %>%
       ),
       name = NULL
     ) +
-  facet_wrap(~predictor, scales = "free")
+  facet_wrap(~predictor, scales = "free") +
+    labs(title = "Distribution of Age and Campaign by Subscription", x = "Value", y = "Count", fill = "Subscription Status")
 ```
 
 The histograms show that the distributions of `age` and `campaign` differ between the two classes. The `age` distribution is right-skewed for both classes, with a higher concentration of younger contacts in the `no` class. The `campaign` distribution is also right-skewed, with a higher number of contacts in the `no` class having fewer contacts during the campaign. These differences suggest that both predictors may be informative for distinguishing between subscribers and non-subscribers.
@@ -104,8 +108,6 @@ The histograms show that the distributions of `age` and `campaign` differ betwee
 Because the distributions of the predictors are skewed, the assumption of multivariate normality may not hold. However, LDA and QDA can still perform well even when this assumption is violated, especially with larger sample sizes.
 
 ```{r}
-  labs(title = "Distribution of Age and Campaign by Subscription", x = "Value", y = "Count", fill = "Subscription Status")
-
 # scatterplot
 train %>%
   ggplot(aes(x = age, y = campaign, color = subscribe)) +
@@ -130,7 +132,9 @@ age_campaign_by_class <- split(train[c("age", "campaign")], train$subscribe)
 lapply(age_campaign_by_class, cov)
 ```
 
-Both correlations between the predictors are near zero, so age and campaign have very little linear association within either class. Subscribers have a wider spread of ages and a narrower spread in campaign. QDA relaxes the assumption on the variance-covariance matrix being the same between classes, so the decision boundary doesn't have to be a straight line.
+Both correlations between age and campaign are near zero, so age and campaign have very little linear association within either subscription class.
+
+Subscribers have a wider spread of ages and a narrower spread in campaign. QDA relaxes the assumption on the variance-covariance matrix being the same between classes, so the decision boundary doesn't have to be a straight line.
 
 ## 4. Fit and compare on training data
 
@@ -138,75 +142,340 @@ Use empirical training class proportions as the starting priors. The starter fit
 
 ```{r}
 library(caret)
-fitControl<-trainControl(method="repeatedcv",
-                        number=5, # 5 folds
-                        repeats=1, # 1 repeat k-fold cross validation
-                        classProbs=TRUE, # compute class probabilities for classification model
-                        summaryFunction=mnLogLoss) # calculates the multinomial logarithmic loss (minus log-likelihood) for classification models to evaluate predicted class probabilities
+set.seed(6372)
+folds <- createFolds(train$subscribe, k = 5, returnTrain = TRUE)
+fitControl <- trainControl(
+  method = "cv", number = 5, index = folds,
+  classProbs = TRUE, summaryFunction = mnLogLoss,
+  savePredictions = "final"
+)
 ```
 
 Fit a baseline LDA model using the `train` function from the `caret` package. The model predicts subscription status based on age and campaign contacts.
 
 ```{r}
-lda.fit<-train(subscribe ~ age + campaign,
+baseline_lda_fit<-train(subscribe ~ age + campaign,
                data=train,
                method="lda",
                trControl=fitControl,
                metric="logLoss")
-#Computing predicted probabilities on the training data
-predictions <- predict(lda.fit, valid, type = "prob")[,"yes"]
-```
 
-The panels compare observed training classes with LDA classifications on validation at an illustrative probability threshold of 0.11. 
+predictions <- predict(baseline_lda_fit, valid, type = "prob")[,"yes"]
+threshold <- 0.11 # note the prior probability of subscription is 0.117, so a threshold of 0.11 is slightly below the prior probability. We prefer sensitivity over specificity, so we choose a threshold below the prior probability to increase the number of predicted positives.
 
-```{r lda-classification-plot, fig.width=10}
-lda_plot_threshold <- 0.11
-lda_valid_probability <- predict(lda_fit, newdata = valid)$posterior[, "yes"]
-
-lda_plot_data <- bind_rows(
+plot_data <- bind_rows(
   transmute(train, age, campaign, classification = subscribe,
             panel = "Training: observed"),
   transmute(valid, age, campaign,
-            classification = factor(ifelse(lda_valid_probability >= lda_plot_threshold,
-                                           "yes", "no"),
+            classification = factor(ifelse(predictions >= threshold,
+                                            "yes", "no"),
                                     levels = levels(train$subscribe)),
             panel = "Validation: LDA predicted")
 ) %>%
   arrange(classification)
 
-ggplot(lda_plot_data, aes(x = age, y = campaign, color = classification)) +
+ggplot(plot_data, aes(x = age, y = campaign, color = classification)) +
   geom_point(alpha = 0.45, size = 1) +
   facet_wrap(~panel, nrow = 1) +
   scale_color_manual(values = subscription_colors, drop = FALSE) +
   labs(x = "Age", y = "Campaign contacts", color = "Subscription") +
   theme_bank()
+
+# Calculate sensitivity and specificity at the chosen threshold.
+class_pred = factor(ifelse(predictions>threshold, "yes", "no"))
+cm <-confusionMatrix(class_pred,valid$subscribe, positive = "yes")
+cm$byClass[1:2] # sensitivity and specificity
 ```
 
-## TODO: Try a different LDA Model
-## TODO: Add a QDA Model
-- Use the same stratified cross-validation folds for LDA and QDA. Compare the two-predictor baseline with any expanded specifications using results from the assessment folds.
+The panels compare observed training classes with LDA classifications on validation at an illustrative probability threshold of 0.11.
 
+## Try a different LDA Model with age centered and quadratic term
 
-- Compare ROC AUC and precision-recall AUC from the `yes` posterior probabilities. For class decisions, compare sensitivity, specificity, and precision. With an imbalanced response, also report the accuracy of always predicting `no`.
-
-- If you choose a threshold other than 0.50, select it from training cross-validation predictions using a stated criterion, such as a sensitivity target. Record the predictor set, priors, and threshold before scoring validation.
-
-## 5. Score the final models on validation
-
-After finalizing your choices, refit each model specification on all training rows. The chunk below is disabled so you can develop the models before scoring validation. Update the fits and thresholds as needed, then enable the chunk.
-
-```{r validation, eval=FALSE}
-lda_p <- predict(lda_fit, newdata = valid)$posterior[, "yes"]
-qda_p <- predict(qda_fit, newdata = valid)$posterior[, "yes"]
-lda_threshold <- 0.11
-qda_threshold <- 0.50
-
-table(observed = valid$subscribe,
-      predicted = factor(ifelse(lda_p >= lda_threshold, "yes", "no"),
-                         levels = c("no", "yes")))
-table(observed = valid$subscribe,
-      predicted = factor(ifelse(qda_p >= qda_threshold, "yes", "no"),
-                         levels = c("no", "yes")))
+```{r}
+train_mean_age <- mean(train$age)
+train$age_c <- train$age - train_mean_age
+valid$age_c <- valid$age - train_mean_age
 ```
 
-## TODO: Summarize the validation metrics for both models in one table. Include a logistic benchmark if it uses the same held-out rows and pre-call information. Discuss whether QDA's flexibility improved held-out performance and how the models differed in identifying subscribers.
+```{r}
+# try age centered and quadratic
+lda.fit2<-train(subscribe ~ age_c + I(age_c^2) + campaign,
+               data=train,
+               method="lda",
+               trControl=fitControl,
+               metric="logLoss")
+
+predictions <- predict(lda.fit2, valid, type = "prob")[,"yes"]
+threshold <- 0.08
+
+plot_data <- bind_rows(
+  transmute(train, age, campaign, classification = subscribe,
+            panel = "Training: observed"),
+  transmute(valid, age, campaign,
+            classification = factor(ifelse(predictions >= threshold,
+                                            "yes", "no"),
+                                    levels = levels(train$subscribe)),
+            panel = "Validation: LDA predicted")
+) %>%
+  arrange(classification)
+
+ggplot(plot_data, aes(x = age, y = campaign, color = classification)) +
+  geom_point(alpha = 0.45, size = 1) +
+  facet_wrap(~panel, nrow = 1) +
+  scale_color_manual(values = subscription_colors, drop = FALSE) +
+  labs(x = "Age", y = "Campaign contacts", color = "Subscription") +
+  theme_bank()
+
+# Calculate sensitivity and specificity at the chosen threshold.
+class_pred = factor(ifelse(predictions>threshold, "yes", "no"))
+cm <-confusionMatrix(class_pred,valid$subscribe, positive = "yes")
+cm$byClass[1:2] # sensitivity and specificity
+```
+The classification plot uses an illustrative cutoff. The model comparison below selects cutoffs using out-of-fold training predictions.
+
+Notice the quadratic shape in the predicted validation classifications. The quadratic term allows the model to capture non-linear relationships between age and subscription status, potentially improving classification performance.
+
+
+```{r}
+# try adding previous
+lda.fit3<-train(subscribe ~ age_c + I(age_c^2) + campaign + previous,
+               data=train,
+               method="lda",
+               trControl=fitControl,
+               metric="logLoss")
+
+predictions <- predict(lda.fit3, valid, type = "prob")[,"yes"]
+threshold <- 0.065
+
+plot_data <- bind_rows(
+  transmute(train, age, campaign, classification = subscribe,
+            panel = "Training: observed"),
+  transmute(valid, age, campaign,
+            classification = factor(ifelse(predictions >= threshold,
+                                            "yes", "no"),
+                                    levels = levels(train$subscribe)),
+            panel = "Validation: LDA predicted")
+) %>%
+  arrange(classification)
+
+ggplot(plot_data, aes(x = age, y = campaign, color = classification)) +
+  geom_point(alpha = 0.45, size = 1) +
+  facet_wrap(~panel, nrow = 1) +
+  scale_color_manual(values = subscription_colors, drop = FALSE) +
+  labs(x = "Age", y = "Campaign contacts", color = "Subscription") +
+  theme_bank()
+
+# Calculate sensitivity and specificity at the chosen threshold.
+class_pred = factor(ifelse(predictions>threshold, "yes", "no"))
+cm <-confusionMatrix(class_pred,valid$subscribe, positive = "yes")
+cm$byClass[1:2] # sensitivity and specificity
+```
+The classification plot uses an illustrative cutoff. The model comparison below selects cutoffs using out-of-fold training predictions.
+
+### Compare LDA models on validation
+
+Both scores use the model's predicted chance that each person subscribes. ROC AUC measures how often the model gives a higher score to a subscriber than to a nonsubscriber, with ties counting as half.
+
+Precision-recall AUC looks at two questions as we change the cutoff. Of the people the model flags, how many actually subscribe? Of all the people who subscribe, how many does the model flag? We summarize this trade-off using average precision. Because subscribers are a small share of the validation set, we use this score as our main comparison. The share of people who subscribed in the validation set is our baseline for a random ranking.
+
+```{r lda-validation-auc}
+lda_models <- list(
+  "Age + campaign" = baseline_lda_fit,
+  "Quadratic age + campaign" = lda.fit2,
+  "Quadratic age + campaign + previous" = lda.fit3
+)
+
+rank_subscribers <- function(observed, probability) {
+  subscriber <- observed == "yes"
+  ranked <- order(probability, decreasing = TRUE)
+  # Include every row tied at a given threshold.
+  score_end <- which(!duplicated(probability[ranked], fromLast = TRUE))
+  true_positives <- cumsum(subscriber[ranked])[score_end]
+  tibble(
+    threshold = probability[ranked][score_end],
+    sensitivity = true_positives / sum(subscriber),
+    specificity = 1 - (score_end - true_positives) / sum(!subscriber),
+    precision = true_positives / score_end
+  )
+}
+
+score_auc <- function(observed, probability) {
+  curve <- rank_subscribers(observed, probability)
+  tibble(
+    roc_auc = as.numeric(pROC::auc(pROC::roc(
+      observed, probability, levels = c("no", "yes"),
+      direction = "<", quiet = TRUE
+    ))),
+    pr_auc = sum(diff(c(0, curve$sensitivity)) * curve$precision)
+  )
+}
+
+lda_validation_probabilities <- lapply(lda_models, function(fit) {
+  predict(fit, newdata = valid, type = "prob")[, "yes"]
+})
+lda_validation_auc <- bind_rows(lapply(lda_validation_probabilities, function(probability) {
+  score_auc(valid$subscribe, probability)
+
+# lda_validation_auc <- bind_rows(lapply(lda_models, function(fit) {
+#   score_auc(valid$subscribe, predict(fit, newdata = valid, type = "prob")[, "yes"])
+}), .id = "model")
+best_pr_models <- lda_validation_auc$model[
+  lda_validation_auc$pr_auc == max(lda_validation_auc$pr_auc)
+]
+best_roc_models <- lda_validation_auc$model[
+  lda_validation_auc$roc_auc == max(lda_validation_auc$roc_auc)
+]
+
+kable(
+  arrange(lda_validation_auc, desc(pr_auc)),
+  digits = 3,
+  col.names = c("LDA predictors", "ROC AUC", "PR AUC (average precision)")
+)
+```
+
+The highest validation PR AUC is `r sprintf("%.3f", max(lda_validation_auc$pr_auc))` (`r paste(best_pr_models, collapse = "; ")`), compared with the baseline of `r sprintf("%.3f", mean(valid$subscribe == "yes"))`. The highest ROC AUC is `r sprintf("%.3f", max(lda_validation_auc$roc_auc))` (`r paste(best_roc_models, collapse = "; ")`). Both comparisons evaluate ranking across thresholds.
+
+```{r lda-validation-roc, fig.width=7, fig.height=6}
+lda_roc_points <- bind_rows(lapply(lda_validation_probabilities, function(probability) {
+  curve <- rank_subscribers(valid$subscribe, probability)
+  tibble(
+    false_positive_rate = c(0, 1 - curve$specificity),
+    true_positive_rate = c(0, curve$sensitivity)
+  )
+}), .id = "model")
+
+lda_roc_labels <- setNames(
+  sprintf("%s (AUC %.3f)", lda_validation_auc$model, lda_validation_auc$roc_auc),
+  lda_validation_auc$model
+)
+
+ggplot(lda_roc_points, aes(false_positive_rate, true_positive_rate, color = model)) +
+  geom_abline(slope = 1, intercept = 0, linetype = "dashed", color = "grey55") +
+  geom_path(linewidth = 0.9) +
+  scale_color_discrete(breaks = names(lda_roc_labels), labels = unname(lda_roc_labels)) +
+  coord_equal(xlim = c(0, 1), ylim = c(0, 1)) +
+  labs(x = "False positive rate", y = "True positive rate (sensitivity)",
+       color = NULL) +
+  theme_bank() +
+  theme(legend.position = "bottom", legend.direction = "vertical")
+```
+
+Each point shows what happens at a different cutoff. The y-axis shows the share of subscribers flagged, and the x-axis shows the share of nonsubscribers flagged. The dashed diagonal represents random ranking. Curves closer to the top left flag more subscribers at the same false positive rate.
+
+## 5. Compare LDA and QDA on shared training folds
+
+We split the training data into five groups with roughly the same percentage of subscribers in each. LDA and QDA use the same groups. For each of the three sets of numeric predictors, we fit the model on four groups and predict for the fifth, taking turns holding out each group. Each fit uses the subscription rate in its four groups as its starting probability.
+
+For LDA and QDA, we combine the predictions from all five held-out groups and choose the set of predictors with the highest precision-recall AUC. This score rewards models that rank actual subscribers near the top. We then choose the highest probability cutoff that still flags at least 70% of actual subscribers. Using the highest cutoff keeps false alarms as low as possible while meeting that target.
+
+```{r lda-qda-cv}
+if (!exists("fitControl", inherits = FALSE) || is.null(fitControl$index) ||
+    !identical(fitControl$savePredictions, "final")) {
+  set.seed(6372)
+  fitControl <- caret::trainControl(
+    method = "cv", number = 5,
+    index = caret::createFolds(train$subscribe, k = 5, returnTrain = TRUE),
+    classProbs = TRUE, summaryFunction = caret::mnLogLoss,
+    savePredictions = "final"
+  )
+}
+
+has_shared_cv_predictions <- function(fit) {
+  predictions <- fit$pred
+  row_index <- predictions$rowIndex
+  identical(fit$control$index, fitControl$index) &&
+    length(row_index) == nrow(train) &&
+    !anyDuplicated(row_index) &&
+    setequal(row_index, seq_len(nrow(train))) &&
+    all(is.finite(predictions$yes))
+}
+
+# Refresh LDA fits left in the R session from before predictions were saved.
+cv_lda_models <- lapply(lda_models, function(fit) {
+  if (has_shared_cv_predictions(fit)) {
+    return(fit)
+  }
+  caret::train(formula(fit), data = train, method = "lda",
+               trControl = fitControl, metric = "logLoss")
+})
+
+qda_models <- lapply(cv_lda_models, function(fit) {
+  caret::train(formula(fit), data = train, method = "qda",
+               trControl = fitControl, metric = "logLoss")
+})
+
+models_by_method <- list(LDA = cv_lda_models, QDA = qda_models)
+cv_results <- bind_rows(lapply(models_by_method, function(models) {
+  bind_rows(lapply(models, function(fit) {
+    if (!has_shared_cv_predictions(fit)) {
+      stop(toupper(fit$method), " (", paste(deparse(formula(fit)), collapse = " "),
+           ") did not save one finite prediction per training row on the shared folds.",
+           call. = FALSE)
+    }
+    cv_predictions <- fit$pred
+    score_auc(cv_predictions$obs, cv_predictions$yes)
+  }), .id = "predictors")
+}), .id = "method")
+
+kable(cv_results, digits = 3)
+
+selected_models <- cv_results %>%
+  group_by(method) %>%
+  slice_max(pr_auc, n = 1, with_ties = FALSE) %>%
+  ungroup()
+
+selected_fits <- Map(function(method, predictors) {
+  models_by_method[[method]][[predictors]]
+}, selected_models$method, selected_models$predictors)
+
+selection_details <- bind_rows(lapply(selected_fits, function(fit) {
+  cv_predictions <- fit$pred
+  cutoff <- rank_subscribers(cv_predictions$obs, cv_predictions$yes) %>%
+    filter(sensitivity >= 0.70) %>%
+    slice_max(threshold, n = 1)
+  transmute(cutoff, threshold, cv_sensitivity = sensitivity,
+            cv_specificity = specificity,
+            prior_no = unname(fit$finalModel$prior["no"]),
+            prior_yes = unname(fit$finalModel$prior["yes"]))
+}))
+
+selected_models <- bind_cols(selected_models, selection_details)
+kable(select(selected_models, method, predictors, prior_no, prior_yes,
+                    threshold, cv_sensitivity, cv_specificity), digits = 5)
+```
+
+## 6. Score the selected models on validation
+
+The thresholds above are fixed before scoring the selected models on validation. We report ranking metrics alongside classification metrics at those thresholds.
+
+```{r validation}
+validation_metrics <- bind_rows(Map(function(fit, threshold) {
+  probability <- predict(fit, newdata = valid, type = "prob")[, "yes"]
+  observed_yes <- valid$subscribe == "yes"
+  predicted_yes <- probability >= threshold
+
+  bind_cols(
+    score_auc(valid$subscribe, probability),
+    tibble(
+      sensitivity = mean(predicted_yes[observed_yes]),
+      specificity = mean(!predicted_yes[!observed_yes]),
+      precision = if (any(predicted_yes)) mean(observed_yes[predicted_yes]) else NA_real_,
+      accuracy = mean(predicted_yes == observed_yes)
+    )
+  )
+}, selected_fits, selected_models$threshold))
+
+no_baseline_accuracy <- mean(valid$subscribe == "no")
+validation_results <- bind_cols(
+  select(selected_models, method, predictors, threshold),
+  validation_metrics
+)
+kable(validation_results, digits = 3)
+best_validation_pr <- validation_results %>%
+  filter(pr_auc == max(pr_auc))
+```
+
+Always predicting `no` gives validation accuracy of `r scales::percent(no_baseline_accuracy, accuracy = 0.1)` and sensitivity of zero. The highest validation PR AUC among the selected fits is `r sprintf("%.3f", max(validation_results$pr_auc))` (`r paste(best_validation_pr$method, collapse = " and ")`). Sensitivity and precision describe how many subscribers each fit finds and how often a predicted subscriber actually subscribes at the training-selected cutoff.
+
+LDA and QDA performed about the same on validation, but since LDA already had a quadratic age term, QDA did not add much. The LDA model with quadratic age, campaign, and previous contacts is the simplest model that performed well on validation.
+
