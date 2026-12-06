@@ -1,0 +1,1685 @@
+---
+title: "Whom to Call for a Deposit"
+subtitle: "MSDS 6372 · Applied Statistics: Inference and Modeling · Fall 2026"
+author: "Aaron Powell and Isabella Westlauer"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    toc_depth: 3
+    df_print: paged
+    code_folding: hide
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(
+  echo = TRUE, message = FALSE, warning = FALSE,
+  fig.width = 8, fig.height = 4.5
+)
+options(scipen = 999)
+```
+
+Full analysis and appendix https://github.com/PowellOnPoint/msds-6372-project2-bank-marketing
+
+```{r helpers}
+library(tidyverse)
+library(knitr)
+library(glmnet)
+library(pROC)
+library(caret)
+library(MASS)
+library(tree)
+
+num <- function(x, digits = 3) formatC(as.numeric(x), format = "f", digits = digits)
+
+# Median of tied Youden cutoffs. J(c) = sensitivity(c) + specificity(c) - 1.
+youden_cutoff <- function(prob, event) {
+  roc_obj <- pROC::roc(event, prob, levels = c("no", "yes"), direction = "<", quiet = TRUE)
+  best <- pROC::coords(
+    roc_obj, x = "best", best.method = "youden",
+    ret = "threshold", transpose = FALSE
+  )
+  cut <- best$threshold[is.finite(best$threshold)]
+  if (length(cut) == 0) stop("No finite Youden cutoff")
+  median(cut)
+}
+
+# Rows of the caret table are predicted labels. Columns are validation labels.
+score_split <- function(model_name, train_prob, valid_prob, train_event, valid_event) {
+  cut <- youden_cutoff(train_prob, train_event)
+  pred <- factor(ifelse(valid_prob >= cut, "yes", "no"), levels = c("no", "yes"))
+  cm <- confusionMatrix(pred, valid_event, positive = "yes")
+  roc_obj <- pROC::roc(
+    valid_event, valid_prob,
+    levels = c("no", "yes"), direction = "<", quiet = TRUE
+  )
+  ci <- pROC::ci.auc(roc_obj)
+  by <- cm$byClass
+  tibble(
+    model = model_name,
+    threshold = cut,
+    sensitivity = unname(by["Sensitivity"]),
+    specificity = unname(by["Specificity"]),
+    prevalence = unname(by["Prevalence"]),
+    ppv = unname(by["Pos Pred Value"]),
+    npv = unname(by["Neg Pred Value"]),
+    auroc = as.numeric(pROC::auc(roc_obj)),
+    auroc_low = unname(ci[1]),
+    auroc_high = unname(ci[3]),
+    tp = unname(cm$table["yes", "yes"]),
+    fp = unname(cm$table["yes", "no"]),
+    fn = unname(cm$table["no", "yes"]),
+    tn = unname(cm$table["no", "no"])
+  )
+}
+
+wald_or <- function(fit, term, scale = 1) {
+  beta <- unname(coef(fit)[[term]] * scale)
+  se <- unname(sqrt(vcov(fit)[term, term]) * abs(scale))
+  z <- qnorm(0.975)
+  c(or = exp(beta), low = exp(beta - z * se), high = exp(beta + z * se))
+}
+
+link_band <- function(fit, newdata) {
+  pred <- predict(fit, newdata = newdata, type = "link", se.fit = TRUE)
+  z <- qnorm(0.975)
+  tibble(
+    probability = as.numeric(plogis(pred$fit)),
+    low = as.numeric(plogis(pred$fit - z * pred$se.fit)),
+    high = as.numeric(plogis(pred$fit + z * pred$se.fit))
+  )
+}
+
+mode_level <- function(x) names(which.max(table(x)))
+
+# A colon is a two-way product from the formula operator ^2.
+# A name containing ^2 is an I() square. Every other slope is a main effect.
+term_role <- function(term) {
+  ifelse(
+    grepl(":", term, fixed = TRUE),
+    "Two-way product",
+    ifelse(grepl("^2", term, fixed = TRUE), "Square", "Main effect")
+  )
+}
+
+theme_bank <- function(base_size = 12) {
+  theme_minimal(base_size = base_size) +
+    theme(
+      plot.title = element_text(face = "bold", color = "#253746"),
+      plot.subtitle = element_text(color = "#64748B"),
+      axis.title = element_text(face = "bold", color = "#253746"),
+      axis.text = element_text(color = "#64748B"),
+      legend.position = "bottom",
+      panel.grid.minor = element_blank(),
+      panel.grid.major = element_line(color = "#D9E2E8", linewidth = 0.3)
+    )
+}
+
+model_colors <- c("Pre-call" = "#298C81", "Completed call" = "#E07A5F")
+month_levels_all <- c(
+  "jan", "feb", "mar", "apr", "may", "jun",
+  "jul", "aug", "sep", "oct", "nov", "dec"
+)
+month_label <- c(
+  jan = "January", feb = "February", mar = "March", apr = "April",
+  may = "May", jun = "June", jul = "July", aug = "August",
+  sep = "September", oct = "October", nov = "November", dec = "December"
+)
+```
+
+
+
+## Introduction
+
+Telephone marketing campaigns run by a Portuguese bank offered clients a long-term deposit. The response, stored as *y*, is binary and records whether the client subscribed.
+
+The analysis has two objectives.
+
+1. Interpretation. Exploratory analysis and a logistic regression on the training contacts identify factors associated with a client's decision to subscribe.
+2. Prediction. A simple logistic regression is used as a baseline. Competing models are then compared on prediction metrics.
+
+Exploratory displays and an additive logistic regression compare a pre-call equation with a completed-call equation that adds call duration. The pre-call equation is the dial list. The predictive comparison then scores a finished call on the macroeconomic extract, and duration enters every classifier in that comparison. The baseline is a logit in campaign count, previous outcome, and duration. The competitors are two penalized logits, a quadratic discriminant analysis, and a classification tree.
+
+## Data Exploration
+
+Contacts come from a Portuguese bank marketing study, Moro, Laureano, and Cortez (2011), https://doi.org/10.24432/C5K306.
+
+*bank-full.csv* records 45,211 contacts, 16 explanatory variables (7 numeric and 9 categorical), and the binary response. The variables describe the client (age, job, marital status, education), client finances (credit default, balance, a housing loan, and a personal loan), the current campaign (contact channel, month, day of month, duration, and the number of contacts), and the previous campaign (days since the prior contact, the number of prior contacts, and the prior outcome).
+
+*bank-additional-full.csv* records 41,188 contacts and 20 explanatory variables. The file omits balance and day of month and adds weekday a call was made as well as five social and economic indicators.
+
+Interpretation equations use *bank-full.csv* since economic indicators are not within control of a banking company.    
+Predictive comparisons use *bank-additional-full.csv*. Five economic indicators are inputs for a principal-component score and for a check on whether a logistic regression remains competitive against unsupervised techniques.
+
+### Data cleaning
+
+The publisher ships each extract as a full file and a 10 percent file. The table below asks whether that 10 percent file can serve as a validation sample. Exact copies are removed, every validation row is checked against the full file, and the subscription proportion is compared across the split.
+
+```{r split}
+bank_full <- read.csv("../Data/bank-full.csv", sep = ";", stringsAsFactors = FALSE)
+valid_full_raw <- read.csv("../Data/bank.csv", sep = ";", stringsAsFactors = FALSE)
+bank_add_raw <- read.csv("../Data/bank-additional-full.csv", sep = ";", stringsAsFactors = FALSE)
+valid_add_raw <- read.csv("../Data/bank-additional.csv", sep = ";", stringsAsFactors = FALSE)
+
+stopifnot(
+  sum(is.na(bank_full)) == 0,
+  sum(duplicated(bank_full)) == 0,
+  sum(is.na(bank_add_raw)) == 0,
+  sum(duplicated(valid_add_raw)) == 0,
+  sum(duplicated(valid_full_raw)) == 0
+)
+
+n_extra_copies <- sum(duplicated(bank_add_raw))
+bank_add <- bank_add_raw %>% distinct()
+stopifnot(nrow(anti_join(valid_add_raw, bank_add, by = names(valid_add_raw))) == 0)
+stopifnot(nrow(anti_join(valid_full_raw, bank_full, by = names(valid_full_raw))) == 0)
+
+full_names <- names(valid_full_raw)
+train_full <- anti_join(bank_full, valid_full_raw, by = full_names) %>%
+  mutate(subscribe = factor(ifelse(y == "yes", "yes", "no"), levels = c("no", "yes")))
+valid_full <- valid_full_raw %>%
+  mutate(subscribe = factor(ifelse(y == "yes", "yes", "no"), levels = c("no", "yes")))
+
+train_add <- anti_join(bank_add, valid_add_raw, by = names(valid_add_raw)) %>%
+  mutate(subscribe = factor(ifelse(y == "yes", "yes", "no"), levels = c("no", "yes")))
+valid_add <- semi_join(bank_add, valid_add_raw, by = names(valid_add_raw)) %>%
+  mutate(subscribe = factor(ifelse(y == "yes", "yes", "no"), levels = c("no", "yes")))
+
+stopifnot(
+  nrow(train_full) + nrow(valid_full) == nrow(bank_full),
+  nrow(train_add) + nrow(valid_add) == nrow(bank_add),
+  nrow(valid_add) == nrow(valid_add_raw),
+  nrow(semi_join(train_full, valid_full_raw, by = full_names)) == 0
+)
+
+se_prop <- function(p, n) sqrt(p * (1 - p) / n)
+p_full_train <- mean(train_full$subscribe == "yes")
+p_full_valid <- mean(valid_full$subscribe == "yes")
+p_add_train <- mean(train_add$subscribe == "yes")
+p_add_valid <- mean(valid_add$subscribe == "yes")
+
+split_summary <- tibble(
+  sample = c(
+    "bank-full training complement",
+    "bank-full validation, bank.csv",
+    "bank-additional training complement",
+    "bank-additional validation, bank-additional.csv"
+  ),
+  n = c(nrow(train_full), nrow(valid_full), nrow(train_add), nrow(valid_add)),
+  subscriptions = c(
+    sum(train_full$subscribe == "yes"),
+    sum(valid_full$subscribe == "yes"),
+    sum(train_add$subscribe == "yes"),
+    sum(valid_add$subscribe == "yes")
+  ),
+  proportion = c(p_full_train, p_full_valid, p_add_train, p_add_valid)
+) %>%
+  mutate(se = se_prop(proportion, n))
+
+kable(split_summary, digits = 4, caption = "Subscription proportion by extract and sample")
+
+stopifnot(
+  n_extra_copies == 12,
+  nrow(bank_full) == 45211,
+  nrow(train_full) == 40690,
+  nrow(valid_full) == 4521,
+  nrow(bank_add) == 41176,
+  nrow(train_add) == 37057,
+  nrow(valid_add) == 4119,
+  abs(p_full_train - 0.1172) < 5e-5,
+  abs(p_full_valid - 0.1152) < 5e-5,
+  abs(p_add_train - 0.1130) < 5e-5,
+  abs(p_add_valid - 0.1095) < 5e-5
+)
+```
+
+The subscription rate is essentially the same on both sides of each split. 10 percent files are usable holdouts for the extracts they were drawn from. 
+
+The table below represents the data at a glance. The mode for categorical variables is used as a reference throughout the analysis.
+
+```{r variable-summary}
+recorded_decimals <- function(x) {
+  for (d in 0:4) {
+    if (all(abs(x - round(x, d)) < 1e-6)) return(d)
+  }
+  4
+}
+
+column_summary <- function(x) {
+  if (is.numeric(x)) {
+    decimals <- recorded_decimals(x)
+    d_center <- if (decimals == 0) 1 else min(decimals + 1, 3)
+    counts <- sort(table(x), decreasing = TRUE)
+    sprintf(
+      "median %s<br>mean %s (SD %s)<br>mode %s (%s%%)<br>min %s; max %s",
+      num(median(x), decimals),
+      num(mean(x), d_center),
+      num(sd(x), d_center),
+      num(as.numeric(names(counts)[1]), decimals),
+      num(100 * as.numeric(counts[1]) / length(x), 1),
+      num(min(x), decimals),
+      num(max(x), decimals)
+    )
+  } else {
+    counts <- sort(table(x), decreasing = TRUE)
+    sprintf(
+      "%d levels; %s (%s%%)",
+      length(counts),
+      names(counts)[1],
+      num(100 * as.numeric(counts[1]) / length(x), 1)
+    )
+  }
+}
+
+catalog <- tibble(
+  role = c(
+    rep("Client", 4),
+    rep("Finances", 4),
+    rep("Current campaign", 6),
+    rep("Previous campaign", 3),
+    rep("Economy", 5),
+    "Response"
+  ),
+  variable = c(
+    "age", "job", "marital", "education",
+    "default", "balance", "housing", "loan",
+    "contact", "day", "month", "day_of_week", "duration", "campaign",
+    "pdays", "previous", "poutcome",
+    "emp.var.rate", "cons.price.idx", "cons.conf.idx", "euribor3m", "nr.employed",
+    "y"
+  )
+)
+
+summarize_extract <- function(df) {
+  tibble(
+    variable = names(df),
+    summary = vapply(df, column_summary, character(1))
+  )
+}
+
+variable_summary <- catalog %>%
+  left_join(summarize_extract(bank_full), by = "variable") %>%
+  left_join(summarize_extract(bank_add), by = "variable", suffix = c("_full", "_add")) %>%
+  mutate(
+    type = case_when(
+      variable == "y" ~ "binary",
+      variable %in% names(bank_full)[vapply(bank_full, is.numeric, logical(1))] |
+        variable %in% names(bank_add)[vapply(bank_add, is.numeric, logical(1))] ~ "numeric",
+      TRUE ~ "categorical"
+    ),
+    bank_full = if_else(is.na(summary_full), "not in this file", summary_full),
+    bank_additional = if_else(is.na(summary_add), "not in this file", summary_add)
+  ) %>%
+  dplyr::select(role, variable, type, bank_full, bank_additional)
+
+stopifnot(setequal(catalog$variable, union(names(bank_full), names(bank_add))))
+
+kable(
+  variable_summary,
+  col.names = c("Role", "Variable", "Type", "bank-full", "bank-additional"),
+  escape = FALSE,
+  caption = sprintf(
+    "Variable summaries on bank-full.csv (n = %s) and on bank-additional-full.csv after %d extra copies are removed (n = %s).",
+    format(nrow(bank_full), big.mark = ","),
+    n_extra_copies,
+    format(nrow(bank_add), big.mark = ",")
+  )
+)
+```
+
+The next table records the coding checks. Days since the prior contact, credit default, unknown loan codes, and calls of length zero are counted on the training rows to evaluate if excluding from training would impact results. 
+
+```{r exclusions}
+se_diff_full <- sqrt(se_prop(p_full_train, nrow(train_full))^2 + se_prop(p_full_valid, nrow(valid_full))^2)
+se_diff_add <- sqrt(se_prop(p_add_train, nrow(train_add))^2 + se_prop(p_add_valid, nrow(valid_add))^2)
+
+n_unknown_and_previous <- sum(train_full$poutcome == "unknown" & train_full$previous > 0)
+n_previous0_not_unknown <- sum(train_full$previous == 0 & train_full$poutcome != "unknown")
+n_default_full <- sum(train_full$default == "yes")
+n_default_full_yes <- sum(train_full$default == "yes" & train_full$subscribe == "yes")
+n_default_add <- sum(train_add$default == "yes")
+n_default_add_yes <- sum(train_add$default == "yes" & train_add$subscribe == "yes")
+n_default_add_valid <- sum(valid_add$default == "yes")
+n_pdays_impure <- sum(train_add$pdays == 999 & train_add$previous > 0)
+n_unknown_pattern <- sum(train_add$housing == "unknown" & train_add$loan == "unknown")
+n_dur0_full <- sum(train_full$duration == 0)
+n_dur0_full_yes <- sum(train_full$duration == 0 & train_full$subscribe == "yes")
+n_dur0_add <- sum(train_add$duration == 0)
+n_dur0_add_yes <- sum(train_add$duration == 0 & train_add$subscribe == "yes")
+
+cleaning_counts <- tibble(
+  check = c(
+    "Extra exact copies removed",
+    "pdays sentinel with a positive prior-contact count",
+    "Credit default = yes",
+    "Credit default = yes and subscribed",
+    "Housing and personal loan both unknown",
+    "Duration = 0",
+    "Duration = 0 and subscribed"
+  ),
+  bank_full_training = c(
+    0,
+    sum(train_full$pdays == -1 & train_full$previous > 0),
+    n_default_full,
+    n_default_full_yes,
+    sum(train_full$housing == "unknown"),
+    n_dur0_full,
+    n_dur0_full_yes
+  ),
+  bank_additional_training = c(
+    n_extra_copies,
+    n_pdays_impure,
+    n_default_add,
+    n_default_add_yes,
+    n_unknown_pattern,
+    n_dur0_add,
+    n_dur0_add_yes
+  )
+)
+kable(cleaning_counts, caption = "Coding counts on the two training samples")
+
+stopifnot(
+  all((train_full$pdays == -1) == (train_full$previous == 0)),
+  n_unknown_and_previous == 5,
+  n_previous0_not_unknown == 0,
+  n_default_full == 739,
+  n_default_full_yes == 43,
+  all(train_full$default %in% c("no", "yes")),
+  all(train_full$housing %in% c("no", "yes")),
+  all(train_full$loan %in% c("no", "yes")),
+  n_pdays_impure == 3674,
+  n_default_add == 2,
+  n_default_add_yes == 0,
+  n_default_add_valid == 1,
+  n_unknown_pattern == 885,
+  all((train_add$housing == "unknown") == (train_add$loan == "unknown")),
+  all((train_add$previous == 0) == (train_add$poutcome == "nonexistent")),
+  n_dur0_full == 3,
+  n_dur0_full_yes == 0,
+  n_dur0_add == 3,
+  n_dur0_add_yes == 0,
+  abs(se_diff_full - 0.0050) < 5e-5,
+  abs(se_diff_add - 0.0051) < 5e-5,
+  abs((p_full_train - p_full_valid) - 0.0019) < 5e-5,
+  abs((p_add_train - p_add_valid) - 0.0035) < 5e-5
+)
+```
+
+The training counts separate codes that repeat one another from codes that are too sparse to support a relationship. On *bank-full*, a prior-contact count of zero is the same state as previous outcome unknown, and *pdays* = −1 is another placeholder for that state. For interpreting pre-call parameters, we keep the count and the outcome but omit *pdays*. Credit default and day of month are set aside for the same reason. The training-AIC comparison below shows that putting the three terms back does not improve the fit.
+
+The macroeconomic extract has some unique observations. *pdays* = 999 is a placeholder for a null or unknown value, judging from the same rows that also have prior contacts. A numeric slope would treat the placeholder as a day count, which further supports removing *pdays* from training. Credit default occurs too rarely to estimate a coefficient, thus we expect to remove this variable during feature selection. Personal loan unknown is recoded to no so the pattern is kept separate from housing, which demonstrates the same unknown value on every one of those observations. Each pattern therefore enters a logistic regression equation once, and a non-estimable slope stays out.
+
+We retain calls of length zero in both training samples, since they are rare and none of those contacts subscribed.
+
+```{r coding-full}
+age_center_full <- mean(train_full$age)
+pdays_center_full <- median(train_full$pdays[train_full$pdays != -1])
+refs_full <- list(
+  job = mode_level(train_full$job),
+  marital = mode_level(train_full$marital),
+  education = mode_level(train_full$education),
+  contact = mode_level(train_full$contact),
+  month = mode_level(train_full$month)
+)
+housing_mode_full <- mode_level(train_full$housing)
+loan_mode_full <- mode_level(train_full$loan)
+
+code_full <- function(df) {
+  df %>%
+    mutate(
+      job = relevel(factor(job), ref = refs_full$job),
+      marital = relevel(factor(marital), ref = refs_full$marital),
+      education = relevel(factor(education), ref = refs_full$education),
+      default = relevel(factor(default), ref = "no"),
+      housing = relevel(factor(housing), ref = "no"),
+      loan = relevel(factor(loan), ref = "no"),
+      contact = relevel(factor(contact), ref = refs_full$contact),
+      month = relevel(factor(month, levels = month_levels_all), ref = refs_full$month),
+      poutcome = relevel(factor(poutcome), ref = "unknown"),
+      pdays_c = ifelse(pdays == -1, 0, pdays - pdays_center_full),
+      age_c = age - age_center_full
+    )
+}
+train_full <- code_full(train_full)
+valid_full <- code_full(valid_full)
+
+stopifnot(
+  abs(age_center_full - 40.91) < 5e-3,
+  refs_full$job == "blue-collar",
+  refs_full$marital == "married",
+  refs_full$education == "secondary",
+  refs_full$contact == "cellular",
+  refs_full$month == "may",
+  housing_mode_full == "yes",
+  loan_mode_full == "no",
+  identical(levels(valid_full$month), levels(train_full$month))
+)
+```
+
+We center age to reveal a slope of an average client. Each categorical reference is the modal training level, and previous outcome uses unknown, the level that matches a prior-contact count of zero. The displays in the next section show the crude month, duration, and previous-outcome patterns those equations will adjust.
+
+### Training patterns
+
+We then seek to find unique patterns to transform or engineer better relationships for modeling as well as identify confounding variables. The two panels below compare the training extracts by month. The first is the contact count. The second is the subscription proportion, with a binomial standard error.
+
+```{r month-plots, fig.height=4.6}
+month_rates <- bind_rows(
+  train_full %>% mutate(extract = "bank-full"),
+  train_add %>% mutate(extract = "bank-additional-full")
+) %>%
+  mutate(month = factor(as.character(month), levels = month_levels_all)) %>%
+  group_by(extract, month) %>%
+  summarise(n = dplyr::n(), p = mean(subscribe == "yes"), .groups = "drop") %>%
+  mutate(se = sqrt(p * (1 - p) / n))
+
+may_is_largest <- month_rates %>%
+  group_by(extract) %>%
+  slice_max(n, n = 1, with_ties = FALSE) %>%
+  pull(month) %>%
+  as.character()
+stopifnot(
+  all(may_is_largest == "may"),
+  all(month_levels_all %in% as.character(month_rates$month[month_rates$extract == "bank-full"])),
+  !any(c("jan", "feb") %in% as.character(month_rates$month[month_rates$extract == "bank-additional-full"]))
+)
+
+ggplot(month_rates, aes(month, n, fill = extract)) +
+  geom_col(position = position_dodge(width = 0.8), width = 0.72) +
+  scale_y_continuous(labels = scales::comma) +
+  scale_fill_manual(values = c(
+    "bank-full" = "#253746",
+    "bank-additional-full" = "#298C81"
+  )) +
+  labs(
+    title = "Training contacts by month",
+    x = NULL, y = "Contacts", fill = NULL
+  ) +
+  theme_bank()
+
+dodge <- position_dodge(width = 0.45)
+ggplot(month_rates, aes(month, p, color = extract, group = extract)) +
+  geom_errorbar(aes(ymin = p - se, ymax = p + se), width = 0.2, position = dodge) +
+  geom_line(position = dodge) +
+  geom_point(position = dodge, size = 2) +
+  scale_y_continuous(labels = scales::percent) +
+  scale_color_manual(values = c(
+    "bank-full" = "#253746",
+    "bank-additional-full" = "#298C81"
+  )) +
+  labs(
+    title = "Training subscription proportion by contact month",
+    subtitle = "Intervals are plus or minus one binomial standard error.",
+    x = NULL, y = "Subscription proportion", color = NULL
+  ) +
+  theme_bank()
+```
+
+May is the bulk of the campaign and has a low subscription proportion. The higher proportions sit in months with far fewer contacts, and January and February occur only in *bank-full*. The trend does not support seasonality and may be confounded by marketing campaigns not captured in the data sets. A later month coefficient holds the other terms in the logistic fit fixed, so these crude proportions are not partial associations. The next display asks the same question of call duration.
+
+```{r duration-crude}
+duration_fit <- train_full %>%
+  transmute(duration, subscribe = as.integer(subscribe == "yes"))
+duration_linear <- glm(subscribe ~ duration, data = duration_fit, family = binomial)
+duration_quadratic <- glm(
+  subscribe ~ duration + I(duration^2),
+  data = duration_fit,
+  family = binomial
+)
+stopifnot(coef(duration_quadratic)[["I(duration^2)"]] < 0)
+
+duration_max_shown <- 2500
+duration_bins <- duration_fit %>%
+  mutate(bin = cut(
+    duration,
+    breaks = c(0, 60, 120, 180, 300, 450, 600, 900, 1200, 1600, 2000, 2500, Inf),
+    right = FALSE
+  )) %>%
+  group_by(bin) %>%
+  summarise(
+    n = dplyr::n(),
+    duration = median(duration),
+    proportion = mean(subscribe),
+    .groups = "drop"
+  ) %>%
+  filter(duration <= duration_max_shown)
+
+duration_grid <- tibble(duration = seq(0, duration_max_shown, length.out = 300))
+duration_grid$linear <- predict(duration_linear, newdata = duration_grid, type = "response")
+duration_grid$quadratic <- predict(duration_quadratic, newdata = duration_grid, type = "response")
+duration_grid <- duration_grid %>%
+  pivot_longer(c(linear, quadratic), names_to = "fit", values_to = "probability")
+
+ggplot() +
+  geom_line(
+    data = duration_grid,
+    aes(duration, probability, color = fit, linetype = fit),
+    linewidth = 0.9
+  ) +
+  geom_point(
+    data = duration_bins,
+    aes(duration, proportion),
+    color = "#5B8DB8",
+    size = 2.6
+  ) +
+  scale_color_manual(
+    values = c(linear = "#64748B", quadratic = "#E07A5F"),
+    labels = c(linear = "Linear fit", quadratic = "Quadratic fit")
+  ) +
+  scale_linetype_manual(
+    values = c(linear = "dashed", quadratic = "solid"),
+    labels = c(linear = "Linear fit", quadratic = "Quadratic fit")
+  ) +
+  scale_y_continuous(labels = scales::percent, limits = c(0, 1)) +
+  labs(
+    title = "Subscription against call duration, bank-full training contacts",
+    subtitle = "Points represent the median proportion",
+    x = "Last-contact duration (seconds)",
+    y = "Subscription proportion",
+    color = NULL, linetype = NULL
+  ) +
+  theme_bank()
+```
+
+A straight line in duration misses a bend in the crude rate. The quadratic logistic fit reaches a maximum, and the linear logistic fit does not. Duration is known only when the call ends, which is why the dial-list equation omits it and the completed-call equation keeps it. The next display turns to previous outcome, the other strong separation in the training sample.
+
+```{r poutcome-crude}
+history_rates <- train_full %>%
+  mutate(poutcome = factor(as.character(poutcome), levels = c("unknown", "failure", "other", "success"))) %>%
+  group_by(poutcome) %>%
+  summarise(n = dplyr::n(), proportion = mean(subscribe == "yes"), .groups = "drop") %>%
+  mutate(se = sqrt(proportion * (1 - proportion) / n))
+
+kable(
+  history_rates,
+  digits = 4,
+  col.names = c("Previous outcome", "n", "Proportion", "SE"),
+  caption = "Training subscription proportion by previous outcome, bank-full.csv"
+)
+
+ggplot(history_rates, aes(poutcome, proportion)) +
+  geom_col(fill = "#298C81", width = 0.72) +
+  geom_errorbar(
+    aes(ymin = proportion - 1.96 * se, ymax = proportion + 1.96 * se),
+    width = 0.15, color = "#253746"
+  ) +
+  geom_text(aes(label = scales::comma(n)), vjust = -2, size = 4, color = "#64748B") +
+  scale_y_continuous(labels = scales::percent, expand = expansion(mult = c(0, 0.12))) +
+  labs(
+    title = "Training subscription proportion by previous outcome",
+    subtitle = "bank-full training contacts. Intervals are Wald intervals on the proportion.",
+    x = NULL, y = "Subscription proportion"
+  ) +
+  theme_bank()
+
+stopifnot(
+  history_rates$n[history_rates$poutcome == "success"] == 1382,
+  abs(history_rates$proportion[history_rates$poutcome == "success"] - 0.648) < 5e-4
+)
+```
+
+A prior success is uncommon and subscribes at a much higher rate than the other previous-outcome levels. The coefficient section reports that contrast after the other terms are held fixed. The additive logistic regressions in the next section are the equations that make that adjustment. 
+
+## Additive logistic regression
+
+### Equations
+
+The event is subscription. We fit both equations by maximum likelihood on the *bank-full* training complement. The pre-call equation is the dial list. It contains centered age, the square of centered age, job, marital status, education, balance, housing, personal loan, contact channel, month, the current-campaign count, the prior-contact count, and previous outcome. Call duration is omitted because duration is observed only when the call ends. The completed-call equation adds duration to the same predictor. The square of centered age depends only on age, so it is still an additive term. The campaign-by-outcome product is fit later, on the macroeconomic extract.
+
+The table below is a screen, not the quoted equation. Each row is one continuous term plus one categorical term. Training AIC in that class names the baseline the fuller equations have to beat.
+
+```{r two-term-full}
+cont_full <- c("age", "balance", "campaign", "day", "previous", "pdays_c")
+cat_full <- c(
+  "job", "marital", "education", "default", "housing", "loan",
+  "contact", "month", "poutcome"
+)
+grid_full <- expand.grid(continuous = cont_full, categorical = cat_full, stringsAsFactors = FALSE)
+grid_full$AIC <- NA_real_
+grid_full$parameters <- NA_integer_
+for (i in seq_len(nrow(grid_full))) {
+  fit_i <- glm(
+    as.formula(paste("subscribe ~", grid_full$continuous[i], "+", grid_full$categorical[i])),
+    data = train_full,
+    family = binomial(link = "logit")
+  )
+  grid_full$AIC[i] <- AIC(fit_i)
+  grid_full$parameters[i] <- fit_i$rank
+}
+grid_full <- grid_full %>% arrange(AIC, parameters)
+stopifnot(
+  nrow(grid_full) == 54,
+  grid_full$continuous[1] == "campaign",
+  grid_full$categorical[1] == "poutcome"
+)
+kable(
+  head(grid_full, 5),
+  digits = 1,
+  caption = "Five smallest training AIC values in the two-term class, bank-full.csv"
+)
+```
+
+Training AIC in this restricted class selects campaign count plus previous outcome. That pair is the baseline the fuller equations have to beat. The fits below add the client record, then call duration.
+
+```{r fit-full}
+f_pre <- subscribe ~ age_c + I(age_c^2) + job + marital + education +
+  balance + housing + loan + contact + month + campaign + previous + poutcome
+f_pre_linear <- subscribe ~ age_c + job + marital + education +
+  balance + housing + loan + contact + month + campaign + previous + poutcome
+f_pre_plus <- subscribe ~ age_c + I(age_c^2) + job + marital + education + default +
+  balance + housing + loan + contact + month + day +
+  campaign + previous + pdays_c + poutcome
+f_done <- update(f_pre, . ~ . + duration)
+f_base_full <- subscribe ~ campaign + poutcome
+
+precall <- glm(f_pre, data = train_full, family = binomial(link = "logit"))
+precall_linear <- glm(f_pre_linear, data = train_full, family = binomial(link = "logit"))
+precall_plus <- glm(f_pre_plus, data = train_full, family = binomial(link = "logit"))
+completed <- glm(f_done, data = train_full, family = binomial(link = "logit"))
+baseline_full <- glm(f_base_full, data = train_full, family = binomial(link = "logit"))
+
+square_lrt <- anova(precall_linear, precall, test = "LRT")
+omit_lrt <- anova(precall, precall_plus, test = "LRT")
+duration_lrt <- anova(precall, completed, test = "LRT")
+
+full_aic <- tibble(
+  equation = c(
+    "Two-term baseline, campaign + previous outcome",
+    "Pre-call, linear age",
+    "Pre-call, square of centered age",
+    "Pre-call plus default, day, and pdays",
+    "Completed call, duration added"
+  ),
+  parameters = c(
+    baseline_full$rank, precall_linear$rank, precall$rank,
+    precall_plus$rank, completed$rank
+  ),
+  AIC = c(
+    AIC(baseline_full), AIC(precall_linear), AIC(precall),
+    AIC(precall_plus), AIC(completed)
+  )
+)
+kable(full_aic, digits = 1, caption = "Training AIC on bank-full.csv. Validation labels are not used.")
+
+b2_age <- unname(coef(precall)[["I(age_c^2)"]])
+vertex_pre <- age_center_full - unname(coef(precall)[["age_c"]]) / (2 * b2_age)
+vertex_done <- age_center_full - unname(coef(completed)[["age_c"]]) / (2 * unname(coef(completed)[["I(age_c^2)"]]))
+
+stopifnot(
+  precall$converged, completed$converged, precall_plus$converged,
+  coef(precall)[["campaign"]] < 0,
+  coef(precall)[["poutcomesuccess"]] > 0,
+  coef(precall)[["balance"]] > 0,
+  coef(precall)[["housingyes"]] < 0,
+  b2_age > 0,
+  coef(completed)[["duration"]] > 0,
+  abs((AIC(precall_linear) - AIC(precall)) - 79.8) < 0.15,
+  abs(square_lrt$Deviance[2] - 81.8) < 0.15,
+  square_lrt$Df[2] == 1,
+  square_lrt[["Pr(>Chi)"]][2] < 0.0001,
+  abs((AIC(precall_plus) - AIC(precall)) - 2.7) < 0.15,
+  abs(omit_lrt$Deviance[2] - 3.3) < 0.15,
+  omit_lrt$Df[2] == 3,
+  omit_lrt[["Pr(>Chi)"]][2] > 0.30,
+  abs((AIC(precall) - AIC(completed)) - 4975.5) < 0.2,
+  abs(vertex_pre - 44.0) < 0.05,
+  abs(vertex_done - 44.5) < 0.05
+)
+```
+
+The square of centered age earns its term. The coefficient on the square is positive, so the fitted log-odds reach a minimum rather than a maximum, and the likelihood-ratio test rejects a straight line in age. Credit default, day of month, and the recentered delay do not earn their terms, which is why the pre-call equation omits them. Adding duration produces a much larger improvement, and that improvement describes a call that has already ended. The pre-call equation remains the equation for choosing whom to contact. The coefficient plot compares the two equations on the same contrasts.
+
+### Coefficients
+
+The figure reports Wald odds ratios from the unpenalized fits. Each ratio holds the other terms in that equation fixed. The normal approximation is the large-sample justification at this training size.
+
+Each curve holds one reference client and moves one term. That client sits at the training median or the modal level. The housing coefficient still contrasts yes with no, while the plotted client has a housing loan, the more common training case. Completed-call fits hold duration at the training median unless duration itself is the term being moved.
+
+```{r contrasts-full, fig.height=5.2}
+median_duration_full <- median(train_full$duration)
+median_duration_no <- median(train_full$duration[train_full$subscribe == "no"])
+median_duration_yes <- median(train_full$duration[train_full$subscribe == "yes"])
+
+reference_full <- data.frame(
+  age_c = median(train_full$age) - age_center_full,
+  job = factor(refs_full$job, levels = levels(train_full$job)),
+  marital = factor(refs_full$marital, levels = levels(train_full$marital)),
+  education = factor(refs_full$education, levels = levels(train_full$education)),
+  balance = median(train_full$balance),
+  housing = factor(housing_mode_full, levels = levels(train_full$housing)),
+  loan = factor(loan_mode_full, levels = levels(train_full$loan)),
+  contact = factor(refs_full$contact, levels = levels(train_full$contact)),
+  month = factor(refs_full$month, levels = levels(train_full$month)),
+  campaign = median(train_full$campaign),
+  previous = median(train_full$previous),
+  duration = median_duration_full,
+  poutcome = factor("unknown", levels = levels(train_full$poutcome)),
+  default = factor("no", levels = levels(train_full$default)),
+  day = median(train_full$day),
+  pdays_c = 0
+)
+
+one_contrast <- function(fit, model, term, label, scale = 1) {
+  w <- wald_or(fit, term, scale)
+  tibble(
+    contrast = label,
+    model = model,
+    odds_ratio = unname(w["or"]),
+    ci_low = unname(w["low"]),
+    ci_high = unname(w["high"])
+  )
+}
+
+contrast_labels <- c(
+  "Duration, plus 60 seconds",
+  "Previous outcome success versus unknown",
+  "Housing loan yes versus no",
+  "Balance, plus 1,000 euros",
+  "Campaign, plus one contact"
+)
+contrasts_full <- bind_rows(
+  one_contrast(precall, "Pre-call", "poutcomesuccess", contrast_labels[2]),
+  one_contrast(completed, "Completed call", "poutcomesuccess", contrast_labels[2]),
+  one_contrast(precall, "Pre-call", "housingyes", contrast_labels[3]),
+  one_contrast(completed, "Completed call", "housingyes", contrast_labels[3]),
+  one_contrast(precall, "Pre-call", "balance", contrast_labels[4], scale = 1000),
+  one_contrast(completed, "Completed call", "balance", contrast_labels[4], scale = 1000),
+  one_contrast(precall, "Pre-call", "campaign", contrast_labels[5]),
+  one_contrast(completed, "Completed call", "campaign", contrast_labels[5]),
+  one_contrast(completed, "Completed call", "duration", contrast_labels[1], scale = 60)
+)
+contrasts_full$model <- factor(contrasts_full$model, levels = c("Pre-call", "Completed call"))
+contrasts_full$contrast <- factor(contrasts_full$contrast, levels = rev(contrast_labels))
+
+kable(
+  contrasts_full %>% arrange(contrast, model),
+  digits = 3,
+  col.names = c("Contrast", "Equation", "Odds ratio", "95% Wald low", "95% Wald high"),
+  caption = "Wald odds ratios. Other terms are held at the reference client. Duration is in the completed-call equation only."
+)
+
+ggplot(contrasts_full, aes(contrast, odds_ratio, color = model)) +
+  geom_hline(yintercept = 1, linetype = "dashed", color = "#64748B") +
+  geom_errorbar(
+    aes(ymin = ci_low, ymax = ci_high),
+    width = 0.15,
+    position = position_dodge(width = 0.45)
+  ) +
+  geom_point(size = 2.6, position = position_dodge(width = 0.45)) +
+  coord_flip() +
+  scale_y_log10(breaks = c(0.5, 1, 2, 4, 8, 16)) +
+  scale_color_manual(values = model_colors, name = NULL) +
+  labs(
+    title = "Odds ratios in the pre-call and completed-call equations",
+    subtitle = "Wald intervals. Completed-call points also hold duration fixed. The axis is a log scale.",
+    x = NULL, y = "Odds ratio"
+  ) +
+  theme_bank()
+
+or_success_pre <- wald_or(precall, "poutcomesuccess")
+or_success_done <- wald_or(completed, "poutcomesuccess")
+or_housing_pre <- wald_or(precall, "housingyes")
+or_housing_done <- wald_or(completed, "housingyes")
+or_balance_pre <- wald_or(precall, "balance", scale = 1000)
+or_campaign_pre <- wald_or(precall, "campaign")
+or_previous_pre <- wald_or(precall, "previous")
+or_duration_60 <- wald_or(completed, "duration", scale = 60)
+
+ref_success <- reference_full
+ref_success$poutcome <- factor("success", levels = levels(train_full$poutcome))
+ref_balance <- reference_full
+ref_balance$balance <- reference_full$balance + 1000
+p_pre <- as.numeric(predict(precall, reference_full, type = "response"))
+p_done <- as.numeric(predict(completed, reference_full, type = "response"))
+p_success_pre <- as.numeric(predict(precall, ref_success, type = "response"))
+p_success_done <- as.numeric(predict(completed, ref_success, type = "response"))
+p_balance_pre <- as.numeric(predict(precall, ref_balance, type = "response"))
+
+stopifnot(
+  abs(median_duration_full - 180) < 1e-8,
+  abs(median_duration_no - 163.5) < 1e-8,
+  abs(median_duration_yes - 423.5) < 1e-8,
+  abs(reference_full$balance - 449) < 1e-8,
+  reference_full$campaign == 2,
+  reference_full$previous == 0,
+  abs(or_success_pre["or"] - 8.39) < 0.02,
+  abs(or_success_pre["low"] - 7.35) < 0.02,
+  abs(or_success_pre["high"] - 9.57) < 0.02,
+  or_success_pre["low"] > 1,
+  abs(or_success_done["or"] - 10.42) < 0.03,
+  abs(or_housing_pre["or"] - 0.578) < 0.004,
+  or_housing_pre["high"] < 1,
+  or_housing_done["high"] < 1,
+  abs(or_balance_pre["or"] - 1.020) < 0.003,
+  or_balance_pre["low"] > 1,
+  abs(or_campaign_pre["or"] - 0.917) < 0.003,
+  or_campaign_pre["high"] < 1,
+  or_previous_pre["low"] < 1,
+  or_previous_pre["high"] > 1,
+  abs(or_duration_60["or"] - 1.286) < 0.003,
+  or_duration_60["low"] > 1,
+  abs(p_pre - 0.077) < 0.001,
+  abs(p_done - 0.034) < 0.001,
+  abs(p_success_pre - 0.413) < 0.002,
+  abs(p_success_done - 0.267) < 0.002,
+  abs(p_balance_pre - 0.079) < 0.001
+)
+```
+
+Previous outcome is the contrast that moves the fitted probability. Balance is detectable at this sample size and barely moves the probability. A housing loan and one more campaign contact both lower the odds. Duration raises the odds of a finished call, and it is not an input to the dial list. The completed-call probability at the reference client sits lower because the held duration is a short call.
+
+A contrast that changes only previous outcome, while the prior-contact count stays at zero, steps off the pairs we actually observe, because those two codes match. The odds ratio is still the coefficient the logistic regression estimates. The prior-contact count itself is a weak partial association: its interval includes 1. The month curves hold this client fixed and move the calendar.
+
+```{r month-effect, fig.height=4.6}
+month_levels_full <- levels(train_full$month)
+month_new <- reference_full[rep(1, length(month_levels_full)), ]
+month_new$month <- factor(month_levels_full, levels = month_levels_full)
+month_prob <- bind_cols(
+  month = month_levels_full,
+  link_band(precall, month_new)
+) %>%
+  mutate(month_name = factor(month_label[as.character(month)], levels = unname(month_label[month_levels_all])))
+
+ggplot(month_prob, aes(month_name, probability)) +
+  geom_errorbar(aes(ymin = low, ymax = high), width = 0.15, color = "#253746") +
+  geom_point(size = 2.6, color = "#298C81") +
+  scale_y_continuous(labels = scales::percent) +
+  labs(
+    title = "Pre-call fitted subscription probability by month",
+    subtitle = "Other covariates fixed at the reference client. Intervals are pointwise Wald intervals.",
+    x = NULL, y = "Fitted probability of subscription"
+  ) +
+  theme_bank() +
+  theme(axis.text.x = element_text(angle = 40, hjust = 1))
+```
+
+The partial month curve is wider where the contact count is smaller. *bank-full.csv* has no economic indicators, so a month coefficient mixes the calendar with the 2008–2010 regime, the same confounding the crude month rates suggested. The previous-outcome curves hold that mix fixed.
+
+```{r poutcome-effect}
+poutcome_levels <- levels(train_full$poutcome)
+poutcome_new <- reference_full[rep(1, length(poutcome_levels)), ]
+poutcome_new$poutcome <- factor(poutcome_levels, levels = poutcome_levels)
+poutcome_both <- bind_rows(
+  bind_cols(level = poutcome_levels, link_band(precall, poutcome_new), model = "Pre-call"),
+  bind_cols(level = poutcome_levels, link_band(completed, poutcome_new), model = "Completed call")
+)
+poutcome_both$model <- factor(poutcome_both$model, levels = c("Pre-call", "Completed call"))
+
+ggplot(poutcome_both, aes(level, probability, color = model)) +
+  geom_errorbar(
+    aes(ymin = low, ymax = high),
+    width = 0.15,
+    position = position_dodge(width = 0.45)
+  ) +
+  geom_point(size = 2.6, position = position_dodge(width = 0.45)) +
+  scale_y_continuous(labels = scales::percent) +
+  scale_color_manual(values = model_colors, name = NULL) +
+  labs(
+    title = "Fitted subscription probability by previous outcome",
+    subtitle = "Same reference client. Completed-call points hold duration at 180 seconds.",
+    x = "Previous campaign outcome",
+    y = "Fitted probability of subscription"
+  ) +
+  theme_bank()
+```
+
+The adjusted gap for a prior success remains large in both equations after the other terms are held fixed. The completed-call points sit lower only because duration is held at a short call. The next curve lets duration move.
+
+```{r duration-effect, fig.width=9}
+duration_window <- quantile(train_full$duration, c(0.01, 0.99))
+duration_partial <- tibble(
+  duration = seq(duration_window[1], duration_window[2], length.out = 120)
+)
+duration_new <- reference_full[rep(1, nrow(duration_partial)), ]
+duration_new$duration <- duration_partial$duration
+duration_partial <- bind_cols(duration_partial, link_band(completed, duration_new))
+
+ggplot(duration_partial, aes(duration, probability)) +
+  geom_ribbon(aes(ymin = low, ymax = high), fill = "#F3D2C7", color = NA) +
+  geom_line(color = "#E07A5F", linewidth = 0.9) +
+  geom_vline(xintercept = median_duration_no, linetype = "dashed", color = "#253746") +
+  geom_vline(xintercept = median_duration_yes, linetype = "dashed", color = "#298C81") +
+  scale_y_continuous(labels = scales::percent) +
+  labs(
+    title = "Completed-call fitted probability against call duration",
+    subtitle = "Other covariates fixed at the reference client. Slate line: median duration when subscribe is no (163.5 seconds). Teal line: median when subscribe is yes (423.5 seconds).",
+    x = "Last-contact duration (seconds)",
+    y = "Fitted probability of subscription"
+  ) +
+  theme_bank()
+```
+
+The partial probability rises across the central range of duration. The bend in the crude rate does not survive once the other terms are held fixed, so the completed-call equation keeps duration as a straight line. Age is the remaining curved term.
+
+## Polynomial term and a campaign interaction
+
+The age curves below are the partial association from the square already tested. The dashed lines mark the minima. We then move to the macroeconomic extract and ask whether that curve, and a campaign-by-outcome product, earn a place beside the economic indicators.
+
+```{r age-effect}
+age_grid <- tibble(age = seq(18, max(train_full$age), by = 1))
+age_new <- reference_full[rep(1, nrow(age_grid)), ]
+age_new$age_c <- age_grid$age - age_center_full
+age_both <- bind_rows(
+  bind_cols(age_grid, link_band(precall, age_new), model = "Pre-call"),
+  bind_cols(age_grid, link_band(completed, age_new), model = "Completed call")
+)
+age_both$model <- factor(age_both$model, levels = c("Pre-call", "Completed call"))
+
+ggplot(age_both, aes(age, probability, color = model, fill = model)) +
+  geom_ribbon(aes(ymin = low, ymax = high), alpha = 0.18, color = NA) +
+  geom_line(linewidth = 0.9) +
+  geom_vline(xintercept = c(vertex_pre, vertex_done), linetype = "dashed", color = "#64748B") +
+  scale_y_continuous(labels = scales::percent) +
+  scale_color_manual(values = model_colors, name = NULL) +
+  scale_fill_manual(values = model_colors, name = NULL) +
+  labs(
+    title = "Fitted subscription probability against age",
+    subtitle = "Same reference client. Dashed lines mark the two minima, age 44.0 and age 44.5. The completed-call curve holds duration at 180 seconds.",
+    x = "Age (years)",
+    y = "Fitted probability of subscription"
+  ) +
+  theme_bank()
+```
+
+One year of age does not have one odds ratio. Both equations bottom out in the mid-forties. The completed-call curve sits lower because duration is still held at a short call.
+
+The macroeconomic models use *bank-additional-full.csv*. We center age at the training mean and take the modal training level as each categorical reference. Personal loan unknown is recoded to no, as in the cleaning step. Previous outcome uses nonexistent, the level that matches a prior-contact count of zero. The campaign plot then asks whether the subscription rate falls as the contact count grows, and whether that fall depends on the prior outcome.
+
+```{r coding-add}
+age_center_add <- mean(train_add$age)
+dow_levels <- c("mon", "tue", "wed", "thu", "fri")
+refs_add <- list(
+  job = mode_level(train_add$job),
+  marital = mode_level(train_add$marital),
+  education = mode_level(train_add$education),
+  contact = mode_level(train_add$contact),
+  month = mode_level(train_add$month),
+  day_of_week = mode_level(train_add$day_of_week)
+)
+month_levels_add <- c("mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec")
+
+code_add <- function(df) {
+  df %>%
+    mutate(
+      job = relevel(factor(job), ref = refs_add$job),
+      marital = relevel(factor(marital), ref = refs_add$marital),
+      education = relevel(factor(education), ref = refs_add$education),
+      housing = relevel(factor(housing), ref = "no"),
+      loan = factor(ifelse(loan == "unknown", "no", loan), levels = c("no", "yes")),
+      contact = relevel(factor(contact), ref = refs_add$contact),
+      month = relevel(factor(month, levels = month_levels_add), ref = refs_add$month),
+      day_of_week = relevel(factor(day_of_week, levels = dow_levels), ref = refs_add$day_of_week),
+      poutcome = relevel(factor(poutcome), ref = "nonexistent"),
+      age_c = age - age_center_add
+    )
+}
+train_add <- code_add(train_add)
+valid_add <- code_add(valid_add)
+stopifnot(
+  abs(age_center_add - 40.01) < 5e-3,
+  refs_add$job == "admin.",
+  refs_add$marital == "married",
+  refs_add$education == "university.degree",
+  refs_add$contact == "cellular",
+  refs_add$month == "may",
+  refs_add$day_of_week == "thu",
+  identical(levels(valid_add$poutcome), levels(train_add$poutcome)),
+  identical(levels(valid_add$month), levels(train_add$month))
+)
+```
+
+```{r interaction-plot}
+camp_bins <- train_add %>%
+  mutate(camp_bin = cut(
+    campaign,
+    breaks = c(1, 2, 3, 5, Inf),
+    right = FALSE,
+    labels = c("1", "2", "3–4", "5+")
+  )) %>%
+  group_by(poutcome, camp_bin) %>%
+  summarise(n = dplyr::n(), proportion = mean(subscribe == "yes"), .groups = "drop") %>%
+  mutate(se = sqrt(proportion * (1 - proportion) / n))
+
+ggplot(camp_bins, aes(camp_bin, proportion)) +
+  geom_col(fill = "#298C81", width = 0.72) +
+  geom_errorbar(
+    aes(ymin = pmax(0, proportion - 1.96 * se), ymax = pmin(1, proportion + 1.96 * se)),
+    width = 0.15, color = "#253746"
+  ) +
+  geom_text(aes(label = n), vjust = -0.5, size = 2.8, color = "#64748B") +
+  facet_wrap(~ poutcome) +
+  scale_y_continuous(labels = scales::percent, expand = expansion(mult = c(0, 0.16))) +
+  labs(
+    title = "Training subscription proportion by campaign count and previous outcome",
+    subtitle = "Macroeconomic training contacts. Intervals are Wald intervals on the proportion. Labels are contact counts.",
+    x = "Contacts in the current campaign",
+    y = "Subscription proportion"
+  ) +
+  theme_bank()
+```
+
+Among prior successes the rate falls once the campaign count is large, and that bin is small. The product of campaign count and previous outcome lets the relationship differ by prior outcome. The AIC table tests whether that product, and the age square, improve the fit.
+
+```{r fit-add}
+f_base_add <- subscribe ~ nr.employed + month
+f_add_linear <- subscribe ~ age_c + job + marital + education + housing + loan +
+  contact + campaign + previous + poutcome + nr.employed + month
+f_add_square <- update(f_add_linear, . ~ . + I(age_c^2))
+f_add <- update(f_add_square, . ~ . + day_of_week)
+f_non <- update(f_add, . ~ . + campaign:poutcome)
+
+baseline_add <- glm(f_base_add, data = train_add, family = binomial(link = "logit"))
+additive_linear <- glm(f_add_linear, data = train_add, family = binomial(link = "logit"))
+additive_square <- glm(f_add_square, data = train_add, family = binomial(link = "logit"))
+additive <- glm(f_add, data = train_add, family = binomial(link = "logit"))
+nonadditive <- glm(f_non, data = train_add, family = binomial(link = "logit"))
+
+square_lrt_add <- anova(additive_linear, additive_square, test = "LRT")
+product_lrt <- anova(additive, nonadditive, test = "LRT")
+
+add_aic <- tibble(
+  equation = c(
+    "Two-term baseline, employee count + month",
+    "Additive, linear age",
+    "Additive, square of centered age",
+    "Additive, age square and weekday",
+    "Nonadditive, campaign × previous outcome"
+  ),
+  parameters = c(
+    baseline_add$rank, additive_linear$rank, additive_square$rank,
+    additive$rank, nonadditive$rank
+  ),
+  AIC = c(
+    AIC(baseline_add), AIC(additive_linear), AIC(additive_square),
+    AIC(additive), AIC(nonadditive)
+  )
+)
+kable(add_aic, digits = 1, caption = "Training AIC on the macroeconomic extract. Validation labels are not used.")
+
+kable(
+  tibble(
+    comparison = c(
+      "Square of centered age versus linear age",
+      "Campaign × previous outcome versus the additive logit"
+    ),
+    df = c(square_lrt_add$Df[2], product_lrt$Df[2]),
+    deviance_difference = c(square_lrt_add$Deviance[2], product_lrt$Deviance[2]),
+    aic_difference = c(
+      AIC(additive_linear) - AIC(additive_square),
+      AIC(additive) - AIC(nonadditive)
+    ),
+    p_value = c(
+      format.pval(square_lrt_add[["Pr(>Chi)"]][2], digits = 3, eps = 0.0001),
+      format.pval(product_lrt[["Pr(>Chi)"]][2], digits = 3, eps = 0.0001)
+    )
+  ),
+  digits = 1,
+  caption = "Likelihood-ratio tests on the macroeconomic training contacts"
+)
+
+stopifnot(
+  baseline_add$converged, additive$converged, nonadditive$converged,
+  coef(additive)[["nr.employed"]] < 0,
+  coef(additive)[["campaign"]] < 0,
+  coef(additive)[["poutcomesuccess"]] > 0,
+  coef(additive)[["I(age_c^2)"]] > 0,
+  coef(additive)[["day_of_weekmon"]] < 0,
+  all(c("campaign:poutcomefailure", "campaign:poutcomesuccess") %in% names(coef(nonadditive))),
+  square_lrt_add[["Pr(>Chi)"]][2] < 0.0001,
+  product_lrt$Df[2] == 2
+)
+```
+
+The age square improves the macroeconomic fit. The campaign-by-outcome products improve it only slightly, and we keep both in the maximum-likelihood equation. Weekday stays in as a main effect. The two-term screen below names the simple baseline those client terms have to beat.
+
+```{r two-term-add}
+cont_add <- c(
+  "age", "campaign", "previous",
+  "emp.var.rate", "cons.price.idx", "cons.conf.idx", "euribor3m", "nr.employed"
+)
+cat_add <- c(
+  "job", "marital", "education", "housing", "loan",
+  "contact", "month", "day_of_week", "poutcome"
+)
+grid_add <- expand.grid(continuous = cont_add, categorical = cat_add, stringsAsFactors = FALSE)
+grid_add$AIC <- NA_real_
+grid_add$parameters <- NA_integer_
+for (i in seq_len(nrow(grid_add))) {
+  fit_i <- glm(
+    as.formula(paste("subscribe ~", grid_add$continuous[i], "+", grid_add$categorical[i])),
+    data = train_add,
+    family = binomial(link = "logit")
+  )
+  grid_add$AIC[i] <- AIC(fit_i)
+  grid_add$parameters[i] <- fit_i$rank
+}
+grid_add <- grid_add %>% arrange(AIC, parameters)
+stopifnot(
+  nrow(grid_add) == 72,
+  grid_add$continuous[1] == "nr.employed",
+  grid_add$categorical[1] == "month"
+)
+kable(
+  head(grid_add, 5),
+  digits = 1,
+  caption = "Five smallest training AIC values in the two-term class, macroeconomic extract"
+)
+```
+
+Training AIC selects the quarterly employee-count indicator plus month. Client attributes have to improve on that baseline. The curve below shows what the indicator does inside the fuller additive equation, with month held fixed. That relationship describes the economic regime, not a lever the manager sets. The finished-call scores come after the components are formed.
+
+### Employee count and principal components
+
+We hold the reference client fixed and move only the employee-count indicator. Month stays at May. The band is a pointwise Wald interval, and the dashed line is the training median.
+
+```{r nr-effect}
+reference_add <- data.frame(
+  age_c = 0,
+  job = factor(refs_add$job, levels = levels(train_add$job)),
+  marital = factor(refs_add$marital, levels = levels(train_add$marital)),
+  education = factor(refs_add$education, levels = levels(train_add$education)),
+  housing = factor("no", levels = levels(train_add$housing)),
+  loan = factor("no", levels = levels(train_add$loan)),
+  contact = factor(refs_add$contact, levels = levels(train_add$contact)),
+  campaign = median(train_add$campaign),
+  previous = median(train_add$previous),
+  poutcome = factor("nonexistent", levels = levels(train_add$poutcome)),
+  nr.employed = median(train_add$nr.employed),
+  month = factor(refs_add$month, levels = levels(train_add$month)),
+  day_of_week = factor(refs_add$day_of_week, levels = levels(train_add$day_of_week))
+)
+or_nr <- wald_or(additive, "nr.employed", scale = 100)
+or_success_add <- wald_or(additive, "poutcomesuccess")
+ref_success_add <- reference_add
+ref_success_add$poutcome <- factor("success", levels = levels(train_add$poutcome))
+p_ref_add <- as.numeric(predict(additive, reference_add, type = "response"))
+p_success_add <- as.numeric(predict(additive, ref_success_add, type = "response"))
+
+nr_grid <- tibble(nr.employed = seq(min(train_add$nr.employed), max(train_add$nr.employed), length.out = 80))
+nr_new <- reference_add[rep(1, nrow(nr_grid)), ]
+nr_new$nr.employed <- nr_grid$nr.employed
+nr_grid <- bind_cols(nr_grid, link_band(additive, nr_new))
+
+ggplot(nr_grid, aes(nr.employed, probability)) +
+  geom_ribbon(aes(ymin = low, ymax = high), fill = "#D9E2E8") +
+  geom_line(color = "#298C81", linewidth = 0.8) +
+  geom_vline(xintercept = reference_add$nr.employed, linetype = "dashed", color = "#64748B") +
+  scale_y_continuous(labels = scales::percent) +
+  labs(
+    title = "Additive fitted probability against the employee-count indicator",
+    subtitle = "Macroeconomic reference client. Month is held at May. Band: pointwise Wald interval. Dashed line: training median.",
+    x = "Quarterly employee-count indicator",
+    y = "Fitted probability"
+  ) +
+  theme_bank()
+
+stopifnot(
+  reference_add$campaign == 2,
+  reference_add$previous == 0,
+  reference_add$nr.employed == 5191,
+  abs(or_nr["or"] - 0.33) < 0.008,
+  abs(or_nr["low"] - 0.31) < 0.008,
+  abs(or_nr["high"] - 0.35) < 0.008,
+  or_nr["high"] < 1,
+  abs(or_success_add["or"] - 3.73) < 0.03,
+  abs(or_success_add["low"] - 3.01) < 0.04,
+  abs(or_success_add["high"] - 4.61) < 0.04,
+  or_success_add["low"] > 1,
+  abs(p_ref_add - 0.051) < 0.002,
+  abs(p_success_add - 0.166) < 0.003
+)
+```
+
+A higher employee count lowers the fitted probability with month held at May. The change sits inside a month and describes a quarterly regime, not a client attribute the manager sets. A prior success cannot appear on this curve. A prior-contact count of zero matches previous outcome nonexistent, so changing only that factor steps off the observed pairs. The odds ratio is still the coefficient the logistic regression estimates.
+
+The scree plot asks whether those five indicators are one regime. An unscaled decomposition would hand the first component to the employee count, which is recorded near 5,000, so we standardize each column before scoring. The bars are shares of standardized variance. The line is the cumulative share. We keep components until the cumulative share reaches 90 percent.
+
+```{r pca, fig.height=4.4}
+macro_names <- c(
+  "emp.var.rate", "cons.price.idx", "cons.conf.idx", "euribor3m", "nr.employed"
+)
+pca_unscaled <- prcomp(train_add[, macro_names], center = TRUE, scale. = FALSE)
+unscaled_leader <- names(which.max(abs(pca_unscaled$rotation[, 1])))
+pca <- prcomp(train_add[, macro_names], center = TRUE, scale. = TRUE)
+variance_share <- pca$sdev^2 / sum(pca$sdev^2)
+cumulative_share <- cumsum(variance_share)
+n_pc <- which(cumulative_share >= 0.90)[1]
+stopifnot(n_pc == 3, unscaled_leader == "nr.employed")
+
+scree <- tibble(
+  component = factor(paste0("PC", seq_along(variance_share)), levels = paste0("PC", seq_along(variance_share))),
+  proportion = variance_share,
+  cumulative = cumulative_share,
+  retained = ifelse(seq_along(variance_share) <= n_pc, "Retained", "Not retained")
+)
+ggplot(scree, aes(component, proportion, fill = retained)) +
+  geom_col(width = 0.72) +
+  geom_line(aes(y = cumulative, group = 1), color = "#253746") +
+  geom_point(aes(y = cumulative), color = "#253746") +
+  scale_y_continuous(labels = scales::percent, limits = c(0, 1)) +
+  scale_fill_manual(values = c("Retained" = "#298C81", "Not retained" = "#D9E2E8")) +
+  labs(
+    title = "Share of standardized macroeconomic variance",
+    subtitle = "Training contacts. Bars are component shares. The line is the cumulative share. Three components reach 90 percent.",
+    x = NULL, y = "Share of variance", fill = NULL
+  ) +
+  theme_bank()
+
+load_long <- as.data.frame(pca$rotation[, 1:3]) %>%
+  tibble::rownames_to_column("indicator") %>%
+  pivot_longer(-indicator, names_to = "component", values_to = "loading")
+ggplot(load_long, aes(component, indicator, fill = loading)) +
+  geom_tile(color = "white") +
+  geom_text(aes(label = sprintf("%.2f", loading)), size = 3, color = "#253746") +
+  scale_fill_gradient2(low = "#E07A5F", mid = "white", high = "#298C81", midpoint = 0) +
+  labs(
+    title = "Loadings on the three retained components",
+    x = NULL, y = NULL, fill = "Loading"
+  ) +
+  theme_bank()
+
+train_add$pc1 <- pca$x[, 1]
+train_add$pc2 <- pca$x[, 2]
+train_add$pc3 <- pca$x[, 3]
+valid_scores <- predict(pca, newdata = valid_add[, macro_names])
+valid_add$pc1 <- valid_scores[, 1]
+valid_add$pc2 <- valid_scores[, 2]
+valid_add$pc3 <- valid_scores[, 3]
+stopifnot(!anyNA(train_add$pc1), !anyNA(valid_add$pc3))
+```
+
+Three components reach the 90 percent rule. The first loads in one direction on the employment-variation rate, Euribor, and the employee count, so five separate coefficients would split one regime. Validation scores use the training center, scale, and rotation. Those scores, and the five indicators themselves, enter the finished-call comparison next. Duration is in every score in that comparison.
+
+## Predictive comparison
+
+The scores below describe a completed contact. Duration is known when the call ends, so it enters every classifier. A dial list cannot use these scores. The comparison is which classifier ranks a finished call.
+
+We start from the two-term equation in campaign count and previous outcome, and we add duration. Each penalized logistic regression uses `glmnet` with \(\alpha = 1\). The candidate columns are the main effects, every two-way product of those main effects, the square of centered age, and the square of duration. The second penalized fit replaces the five indicators with the three component scores, including inside the products. Ten-fold cross-validation on the training sample, with seed 6372, chooses `lambda.min`, the penalty that maximizes the cross-validated ROC area. The scored probabilities use that penalty. Constant columns are dropped before the fit, because `glmnet` standardizes a column before penalizing it.
+
+```{r lasso-duration, fig.height=4.6}
+# Validation factors use the training level set, including levels absent
+# from the 10 percent file, so the two model matrices share column names.
+for (nm in c(
+  "job", "marital", "education", "housing", "loan", "contact",
+  "month", "day_of_week", "poutcome"
+)) {
+  valid_add[[nm]] <- factor(as.character(valid_add[[nm]]), levels = levels(train_add[[nm]]))
+}
+
+baseline_done <- glm(
+  subscribe ~ campaign + poutcome + duration,
+  data = train_add,
+  family = binomial(link = "logit")
+)
+stopifnot(baseline_done$converged, coef(baseline_done)[["duration"]] > 0)
+
+# ^2 expands every main effect and every product of two main effects.
+# The two squares sit outside that expansion. A three-way product is not named.
+x_train_raw <- model.matrix(
+  ~ (age_c + duration + campaign + previous +
+      job + marital + education + housing + loan + contact +
+      month + day_of_week + poutcome +
+      emp.var.rate + cons.price.idx + cons.conf.idx + euribor3m + nr.employed)^2 +
+    I(age_c^2) + I(duration^2),
+  data = train_add
+)[, -1, drop = FALSE]
+x_valid_raw <- model.matrix(
+  ~ (age_c + duration + campaign + previous +
+      job + marital + education + housing + loan + contact +
+      month + day_of_week + poutcome +
+      emp.var.rate + cons.price.idx + cons.conf.idx + euribor3m + nr.employed)^2 +
+    I(age_c^2) + I(duration^2),
+  data = valid_add
+)[, -1, drop = FALSE]
+train_sd <- apply(x_train_raw, 2, stats::sd)
+keep_col <- colnames(x_train_raw)[is.finite(train_sd) & train_sd > 0]
+keep_col <- intersect(keep_col, colnames(x_valid_raw))
+n_dropped_const <- ncol(x_train_raw) - length(keep_col)
+x_train <- Matrix::Matrix(x_train_raw[, keep_col, drop = FALSE], sparse = TRUE)
+x_valid <- Matrix::Matrix(x_valid_raw[, keep_col, drop = FALSE], sparse = TRUE)
+rm(x_train_raw, x_valid_raw)
+stopifnot(
+  identical(colnames(x_train), colnames(x_valid)),
+  "duration" %in% colnames(x_train),
+  "I(duration^2)" %in% colnames(x_train)
+)
+
+set.seed(6372)
+cv_lasso <- cv.glmnet(
+  x_train,
+  as.integer(train_add$subscribe == "yes"),
+  family = "binomial",
+  alpha = 1,
+  nfolds = 10,
+  type.measure = "auc",
+  standardize = TRUE
+)
+plot(cv_lasso)
+title(main = "Cross-validated ROC area against the lasso penalty", line = 2.4)
+
+beta_min <- as.matrix(coef(cv_lasso, s = "lambda.min"))
+lasso_terms <- tibble(
+  term = rownames(beta_min),
+  coefficient = beta_min[, 1]
+) %>%
+  dplyr::filter(term != "(Intercept)") %>%
+  mutate(
+    role = factor(
+      term_role(term),
+      levels = c("Main effect", "Square", "Two-way product")
+    ),
+    kept = coefficient != 0
+  )
+role_table <- lasso_terms %>%
+  group_by(role, .drop = FALSE) %>%
+  summarise(offered = n(), kept = sum(kept), .groups = "drop")
+kable(
+  role_table,
+  caption = "Columns offered to the indicator lasso, and columns kept at lambda.min."
+)
+
+x_train_pc_raw <- model.matrix(
+  ~ (age_c + duration + campaign + previous +
+      job + marital + education + housing + loan + contact +
+      month + day_of_week + poutcome +
+      pc1 + pc2 + pc3)^2 +
+    I(age_c^2) + I(duration^2),
+  data = train_add
+)[, -1, drop = FALSE]
+x_valid_pc_raw <- model.matrix(
+  ~ (age_c + duration + campaign + previous +
+      job + marital + education + housing + loan + contact +
+      month + day_of_week + poutcome +
+      pc1 + pc2 + pc3)^2 +
+    I(age_c^2) + I(duration^2),
+  data = valid_add
+)[, -1, drop = FALSE]
+train_sd_pc <- apply(x_train_pc_raw, 2, stats::sd)
+keep_col_pc <- colnames(x_train_pc_raw)[is.finite(train_sd_pc) & train_sd_pc > 0]
+keep_col_pc <- intersect(keep_col_pc, colnames(x_valid_pc_raw))
+x_train_pc <- Matrix::Matrix(x_train_pc_raw[, keep_col_pc, drop = FALSE], sparse = TRUE)
+x_valid_pc <- Matrix::Matrix(x_valid_pc_raw[, keep_col_pc, drop = FALSE], sparse = TRUE)
+rm(x_train_pc_raw, x_valid_pc_raw)
+stopifnot(
+  identical(colnames(x_train_pc), colnames(x_valid_pc)),
+  "duration" %in% colnames(x_train_pc),
+  "I(duration^2)" %in% colnames(x_train_pc)
+)
+
+set.seed(6372)
+cv_lasso_pc <- cv.glmnet(
+  x_train_pc,
+  as.integer(train_add$subscribe == "yes"),
+  family = "binomial",
+  alpha = 1,
+  nfolds = 10,
+  type.measure = "auc",
+  standardize = TRUE
+)
+
+n_squares <- sum(lasso_terms$role == "Square")
+duration_square_kept <- any(lasso_terms$term == "I(duration^2)" & lasso_terms$kept)
+stopifnot(n_dropped_const > 0, n_squares == 2, duration_square_kept)
+```
+
+`lambda.min` maximizes the cross-validated training area. That area is an out-of-fold training estimate, not the validation area below. Most of the offered columns are two-way products, and the penalty sets many of them to zero. The square of duration stays, so the finished-call curve is allowed to bend. The second fit uses the same penalty rule, with the three components in place of the five indicators.
+
+### Quadratic discriminant
+
+Quadratic discriminant analysis treats nine numeric columns as multivariate normal inside each class, with a separate covariance for subscribers and for non-subscribers. The columns are age, duration, campaign, the prior-contact count, and the five indicators. We standardize each column with the training mean and the training standard deviation. The principal-component scores stay in the penalized logistic regression and do not enter this fit. Job, month, and the other factors stay in the logistic regressions, because a normal distribution is not defined on those factors.
+
+The contour checks that normal assumption. A normal class would draw one ellipse. The points are a training sample, so the contour lines stay visible.
+
+```{r qda-duration, fig.height=5}
+disc_names <- c(
+  "age", "duration", "campaign", "previous",
+  "emp.var.rate", "cons.price.idx", "cons.conf.idx", "euribor3m", "nr.employed"
+)
+for (nm in disc_names) {
+  mu <- mean(train_add[[nm]])
+  s <- stats::sd(train_add[[nm]])
+  train_add[[paste0(nm, "_s")]] <- (train_add[[nm]] - mu) / s
+  valid_add[[paste0(nm, "_s")]] <- (valid_add[[nm]] - mu) / s
+}
+scaled_disc <- paste0(disc_names, "_s")
+stopifnot(!anyNA(train_add[scaled_disc]), !anyNA(valid_add[scaled_disc]))
+
+cov_no <- cov(train_add[train_add$subscribe == "no", scaled_disc])
+cov_yes <- cov(train_add[train_add$subscribe == "yes", scaled_disc])
+assumption_table <- tibble(
+  quantity = c(
+    "Condition number, non-subscriber covariance",
+    "Condition number, subscriber covariance",
+    "Generalized-variance ratio, subscriber over non-subscriber",
+    "Proportion with prior-contact count 0"
+  ),
+  value = c(
+    kappa(cov_no, exact = TRUE),
+    kappa(cov_yes, exact = TRUE),
+    det(cov_yes) / det(cov_no),
+    mean(train_add$previous == 0)
+  )
+)
+kable(
+  assumption_table,
+  digits = 2,
+  caption = "Within-class scale of the nine standardized columns."
+)
+
+set.seed(6372)
+contour_points <- train_add[sample(nrow(train_add), 4000), ]
+ggplot(train_add, aes(duration_s, nr.employed_s, colour = subscribe)) +
+  geom_point(data = contour_points, size = 0.3) +
+  geom_density2d() +
+  scale_color_manual(values = c("no" = "#94A3B8", "yes" = "#298C81")) +
+  labs(
+    title = "Duration and the employee count, within the discriminant fit",
+    subtitle = "Training contacts. Both columns are standardized. A normal class would be one ellipse.",
+    x = "Standardized duration",
+    y = "Standardized employee count",
+    colour = "Subscribed"
+  ) +
+  theme_bank()
+
+qda_fit <- qda(
+  subscribe ~ age_s + duration_s + campaign_s + previous_s +
+    emp.var.rate_s + cons.price.idx_s + cons.conf.idx_s +
+    euribor3m_s + nr.employed_s,
+  data = train_add
+)
+qda_check <- predict(qda_fit, newdata = valid_add)$posterior
+stopifnot(
+  inherits(qda_fit, "qda"),
+  "yes" %in% colnames(qda_check),
+  !anyNA(qda_check),
+  nrow(qda_check) == nrow(valid_add)
+)
+```
+
+The two classes do not share a shape. Non-subscribers pile up at short calls, and subscribers stretch along duration, on top of the horizontal bands of a quarterly employee count. A linear discriminant would force one covariance on those two shapes, so we leave it out of the comparison. Two covariances still do not produce an ellipse. The prior-contact count is a point mass at zero, and that assumption is not repaired. The factors stay out of this fit. The tree is the classifier that does not require a normal shape.
+
+### Classification tree
+
+The tree is the nonparametric classifier. We use the default control in `tree`: a terminal node of at least 10 contacts, a child of at least 5, and a 1 percent deviance reduction. The validation sample does not set those three numbers. The formula names age, duration, campaign, the prior-contact count, the client factors, and the five indicators. A split on one predictor followed by a split on another is the interaction the tree can represent. We do not write out a square.
+
+```{r tree-duration, fig.width=11, fig.height=7}
+class_tree <- tree(
+  subscribe ~ age + duration + campaign + previous +
+    job + marital + education + housing + loan + contact +
+    month + day_of_week + poutcome +
+    emp.var.rate + cons.price.idx + cons.conf.idx + euribor3m + nr.employed,
+  data = train_add
+)
+plot(class_tree, main = "Classification tree on a completed contact")
+text(class_tree, pretty = 0, cex = 0.8)
+tree_summary <- summary(class_tree)
+tree_size <- tree_summary$size
+tree_vars <- as.character(tree_summary$used)
+tree_check <- predict(class_tree, newdata = valid_add, type = "vector")
+stopifnot(
+  inherits(class_tree, "tree"),
+  "duration" %in% tree_vars,
+  identical(colnames(tree_check), c("no", "yes")),
+  !anyNA(tree_check),
+  nrow(tree_check) == nrow(valid_add)
+)
+```
+
+Duration is one of the splits, so the tree describes a finished call. Each terminal node contributes one score, the training subscription proportion in that node. The validation comparison next checks that score against the penalized logistic regressions.
+
+### Validation metrics
+
+Sensitivity is the proportion of validation subscribers placed on the list. Specificity is the proportion of non-subscribers left off the list. The positive predictive value is the subscription proportion on the list. The negative predictive value is the non-subscription proportion off the list. Prevalence is the validation subscription proportion. The ROC area, with a DeLong 95 percent confidence interval, is the probability that a random validation subscriber outranks a random validation non-subscriber.
+
+The file has no euro payoff, so we do not use a Bayes cutoff. A threshold of 0.5 lies far above a subscription proportion near 0.11. Each confusion matrix uses the training Youden cutoff, \(J(c) = \text{sensitivity}(c) + \text{specificity}(c) - 1\) (Youden, 1950). Validation labels do not choose \(c\).
+
+```{r validation, fig.height=5.6}
+train_prob <- list(
+  Baseline = fitted(baseline_done),
+  Lasso = as.numeric(predict(cv_lasso, x_train, s = "lambda.min", type = "response")),
+  "PCA lasso" = as.numeric(predict(cv_lasso_pc, x_train_pc, s = "lambda.min", type = "response")),
+  QDA = predict(qda_fit, newdata = train_add)$posterior[, "yes"],
+  Tree = predict(class_tree, newdata = train_add, type = "vector")[, "yes"]
+)
+valid_prob <- list(
+  Baseline = predict(baseline_done, valid_add, type = "response"),
+  Lasso = as.numeric(predict(cv_lasso, x_valid, s = "lambda.min", type = "response")),
+  "PCA lasso" = as.numeric(predict(cv_lasso_pc, x_valid_pc, s = "lambda.min", type = "response")),
+  QDA = predict(qda_fit, newdata = valid_add)$posterior[, "yes"],
+  Tree = predict(class_tree, newdata = valid_add, type = "vector")[, "yes"]
+)
+
+score_table <- bind_rows(lapply(names(valid_prob), function(model_name) {
+  score_split(
+    model_name,
+    train_prob[[model_name]],
+    valid_prob[[model_name]],
+    train_add$subscribe,
+    valid_add$subscribe
+  )
+}))
+score_table$model <- factor(score_table$model, levels = names(valid_prob))
+score_table <- score_table %>% arrange(model)
+
+score_show <- score_table %>%
+  mutate(auroc_ci = sprintf("%.3f (%.3f, %.3f)", auroc, auroc_low, auroc_high)) %>%
+  dplyr::select(model, threshold, sensitivity, specificity, prevalence, ppv, npv, auroc_ci)
+kable(
+  score_show,
+  digits = 3,
+  col.names = c(
+    "Model", "Threshold", "Sensitivity", "Specificity",
+    "Prevalence", "PPV", "NPV", "AUROC (DeLong 95% CI)"
+  ),
+  caption = "Validation metrics on bank-additional.csv. Duration is a predictor in every row. The threshold is the training Youden cutoff."
+)
+kable(
+  score_table %>% dplyr::select(model, threshold, tp, fp, fn, tn),
+  digits = 3,
+  col.names = c("Model", "Threshold", "TP", "FP", "FN", "TN"),
+  caption = "Validation counts at the training Youden cutoff."
+)
+
+roc_frame <- bind_rows(lapply(names(valid_prob), function(model_name) {
+  roc_obj <- pROC::roc(
+    valid_add$subscribe, valid_prob[[model_name]],
+    levels = c("no", "yes"), direction = "<", quiet = TRUE
+  )
+  tibble(model = model_name, fpr = 1 - roc_obj$specificities, tpr = roc_obj$sensitivities)
+}))
+roc_colors <- c(
+  Baseline = "#64748B",
+  Lasso = "#E07A5F",
+  "PCA lasso" = "#298C81",
+  QDA = "#5B8DB8",
+  Tree = "#253746"
+)
+ggplot(roc_frame, aes(fpr, tpr, color = model)) +
+  geom_abline(slope = 1, intercept = 0, linewidth = 0.3, color = "#94A3B8") +
+  geom_path(linewidth = 0.7) +
+  scale_color_manual(values = roc_colors) +
+  coord_equal() +
+  labs(
+    title = "Validation ROC curves, completed contact",
+    subtitle = paste0("n = ", nrow(valid_add), " validation contacts. Duration is a predictor in every curve."),
+    x = "False positive rate (1 − specificity)",
+    y = "True positive rate (sensitivity)",
+    color = NULL
+  ) +
+  theme_bank()
+
+roc_of <- function(model_name) {
+  pROC::roc(
+    valid_add$subscribe, valid_prob[[model_name]],
+    levels = c("no", "yes"), direction = "<", quiet = TRUE
+  )
+}
+p_pca_vs_lasso <- pROC::roc.test(
+  roc_of("PCA lasso"), roc_of("Lasso"),
+  paired = TRUE, method = "delong"
+)$p.value
+row_of <- function(nm) score_table %>% dplyr::filter(model == nm)
+lasso_row <- row_of("Lasso")
+pca_row <- row_of("PCA lasso")
+qda_row <- row_of("QDA")
+tree_row <- row_of("Tree")
+base_row <- row_of("Baseline")
+
+logit_name <- if (p_pca_vs_lasso > 0.05 || pca_row$auroc >= lasso_row$auroc) {
+  "PCA lasso"
+} else {
+  "Lasso"
+}
+logit_auroc <- if (logit_name == "PCA lasso") pca_row$auroc else lasso_row$auroc
+p_qda_vs_logit <- pROC::roc.test(
+  roc_of("QDA"), roc_of(logit_name),
+  paired = TRUE, method = "delong"
+)$p.value
+p_tree_vs_logit <- pROC::roc.test(
+  roc_of("Tree"), roc_of(logit_name),
+  paired = TRUE, method = "delong"
+)$p.value
+qda_beats <- qda_row$auroc > logit_auroc && p_qda_vs_logit <= 0.05
+tree_beats <- tree_row$auroc > logit_auroc && p_tree_vs_logit <= 0.05
+deploy_name <- if (qda_beats && tree_beats) {
+  if (qda_row$auroc >= tree_row$auroc) "QDA" else "Tree"
+} else if (qda_beats) {
+  "QDA"
+} else if (tree_beats) {
+  "Tree"
+} else {
+  logit_name
+}
+deploy_row <- row_of(deploy_name)
+p_vs_base <- pROC::roc.test(
+  roc_of(deploy_name), roc_of("Baseline"),
+  paired = TRUE, method = "delong"
+)$p.value
+
+stopifnot(
+  lasso_row$auroc > 0.93,
+  pca_row$auroc > 0.93,
+  abs(lasso_row$auroc - 0.941) < 0.01,
+  abs(pca_row$auroc - 0.941) < 0.01,
+  abs(base_row$auroc - 0.871) < 0.01,
+  abs(qda_row$auroc - 0.901) < 0.01,
+  abs(tree_row$auroc - 0.924) < 0.01,
+  p_pca_vs_lasso > 0.05,
+  deploy_name == "PCA lasso",
+  p_vs_base < 0.001,
+  p_qda_vs_logit < 0.05,
+  p_tree_vs_logit < 0.05
+)
+```
+
+The penalized logistic regressions are the ranking. Their validation areas agree, and the paired test does not separate them. The tree and the quadratic discriminant sit below that pair. We deploy the principal-component lasso, because the employment-variation rate, Euribor, and the employee count are one regime. The positive predictive value on that row is the yield of a listed contact. The counts are in the second table.
+
+## Conclusions
+
+Rank the dial list with the pre-call logistic regression on the *bank-full* training complement. A prior success is the contrast that moves the reference probability, from `r num(p_pre, 3)` to `r num(p_success_pre, 3)`, with odds ratio `r num(or_success_pre["or"], 2)` (95% Wald interval `r num(or_success_pre["low"], 2)` to `r num(or_success_pre["high"], 2)`). A housing loan and the campaign count lower the odds. Balance is detectable and small on the probability scale. The intervals are in the coefficient table.
+
+Keep duration out of the dial list. It dominates the fit of a call that has already ended, which is why the completed-call equation lowers training AIC by thousands and why a finished-call score is a different decision.
+
+On a completed contact in the macroeconomic extract, rank with the `r deploy_name`. Its validation area is `r num(deploy_row$auroc, 3)` (DeLong 95 percent confidence interval `r num(deploy_row$auroc_low, 3)` to `r num(deploy_row$auroc_high, 3)`, *n* = `r nrow(valid_add)`). The lasso on the five indicators is not separated from it. The quadratic discriminant and the tree do not improve that ranking. At the training Youden cutoff, the deployed list yields `r num(deploy_row$ppv, 3)` subscriptions per listed contact, against a prevalence of `r num(deploy_row$prevalence, 3)`.
+
+Both validation files are 10 percent samples from the same period as the training complements. No client identifier is recorded, so one person can fall on both sides of a split. A manager who has a euro cost ratio should move the Youden cutoff. A month coefficient on *bank-full.csv* mixes the calendar with the 2008–2010 regime, the confounding already visible in the crude month rates. The employee-count relationship holds month fixed, and the training range of the indicator is the boundary for extrapolation.

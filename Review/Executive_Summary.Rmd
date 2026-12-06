@@ -127,22 +127,23 @@ Telephone marketing campaigns run by a Portuguese bank offered clients a long-te
 The analysis has two objectives.
 
 1. Interpretation. Exploratory analysis and a logistic regression on the training contacts identify factors associated with a client's decision to subscribe.
-2. Prediction. A simple logistic regression is the baseline. Competing models are then compared on prediction metrics.
+2. Prediction. A simple logistic regression is used as a baseline. Competing models are then compared on prediction metrics.
 
 Exploratory displays and an additive logistic regression compare a pre-call equation with a completed-call equation that adds call duration. A further specification adds a square in age and a campaign-by-outcome interaction. The predictive comparison places logistic scores against principal-component scores and a classification tree.
 
 ## Data Exploration
 
-The contacts come from the Portuguese bank marketing study of Moro, Laureano, and Cortez (2011), https://doi.org/10.24432/C5K306.
+Contacts come from a Portuguese bank marketing study, Moro, Laureano, and Cortez (2011), https://doi.org/10.24432/C5K306.
 
 *bank-full.csv* records 45,211 contacts, 16 explanatory variables (7 numeric and 9 categorical), and the binary response. The variables describe the client (age, job, marital status, education), client finances (credit default, balance, a housing loan, and a personal loan), the current campaign (contact channel, month, day of month, duration, and the number of contacts), and the previous campaign (days since the prior contact, the number of prior contacts, and the prior outcome).
 
-*bank-additional-full.csv* records 41,188 contacts and 20 explanatory variables. The file omits balance and day of month and adds the weekday and five social and economic indicators.
+*bank-additional-full.csv* records 41,188 contacts and 20 explanatory variables. The file omits balance and day of month and adds weekday a call was made as well as five social and economic indicators.
 
-Interpretation equations use *bank-full.csv*. Balance, the campaign count, and the prior outcome are quantities a campaign manager can read before the next call. Predictive comparisons use *bank-additional-full.csv*. The five indicators are the inputs for a principal-component score and for a check on whether a logistic regression remains competitive once the indicators are available.
+Interpretation equations use *bank-full.csv* since economic indicators are not within control of a banking company.    
+Predictive comparisons use *bank-additional-full.csv*. Five economic indicators are inputs for a principal-component score and for a check on whether a logistic regression remains competitive against unsupervised techniques.
 
 ### Data cleaning
-
+<!-- should be sentence or two here introducing the next graphic, like an academic textbook -->
 ```{r split}
 bank_full <- read.csv("../Data/bank-full.csv", sep = ";", stringsAsFactors = FALSE)
 valid_full_raw <- read.csv("../Data/bank.csv", sep = ";", stringsAsFactors = FALSE)
@@ -221,9 +222,101 @@ stopifnot(
 )
 ```
 
-*bank-full.csv* has 45,211 contacts and no duplicate rows. The validation sample is every row of *bank.csv* (*n* = 4,521), and the training sample is the complement (*n* = 40,690). *bank-additional-full.csv* contributes 12 extra exact copies. After the copies are removed, 41,176 contacts remain. The validation sample is every row of *bank-additional.csv* (*n* = 4,119), and the training sample is the complement (*n* = 37,057). The difference in subscription proportions, training minus validation, is 0.0019 (SE 0.0050) on *bank-full* and 0.0035 (SE 0.0051) on the macroeconomic extract. The split table reports each proportion and binomial standard error.
+*bank-full.csv* and *bank-additional-full.csv* share the client record, the campaign fields, and the response. Balance and day of month are recorded only in *bank-full.csv*. Weekday and the five economic indicators are recorded only in *bank-additional-full.csv*. A numeric cell labels the median, the mean and its standard deviation, the modal value and its percentage, and the minimum and maximum. A categorical cell is the number of levels and the modal level, with that level's percentage of the extract.
 
-The binomial standard error treats contacts as independent. No client identifier is present, so the standard error can understate the variance of the proportion. Every coefficient, penalty, component direction, and cutoff uses the training sample of the extract in the equation. Validation labels enter only the predictive comparison.
+```{r variable-summary}
+recorded_decimals <- function(x) {
+  for (d in 0:4) {
+    if (all(abs(x - round(x, d)) < 1e-6)) return(d)
+  }
+  4
+}
+
+column_summary <- function(x) {
+  if (is.numeric(x)) {
+    decimals <- recorded_decimals(x)
+    d_center <- if (decimals == 0) 1 else min(decimals + 1, 3)
+    counts <- sort(table(x), decreasing = TRUE)
+    sprintf(
+      "median %s<br>mean %s (SD %s)<br>mode %s (%s%%)<br>min %s; max %s",
+      num(median(x), decimals),
+      num(mean(x), d_center),
+      num(sd(x), d_center),
+      num(as.numeric(names(counts)[1]), decimals),
+      num(100 * as.numeric(counts[1]) / length(x), 1),
+      num(min(x), decimals),
+      num(max(x), decimals)
+    )
+  } else {
+    counts <- sort(table(x), decreasing = TRUE)
+    sprintf(
+      "%d levels; %s (%s%%)",
+      length(counts),
+      names(counts)[1],
+      num(100 * as.numeric(counts[1]) / length(x), 1)
+    )
+  }
+}
+
+catalog <- tibble(
+  role = c(
+    rep("Client", 4),
+    rep("Finances", 4),
+    rep("Current campaign", 6),
+    rep("Previous campaign", 3),
+    rep("Economy", 5),
+    "Response"
+  ),
+  variable = c(
+    "age", "job", "marital", "education",
+    "default", "balance", "housing", "loan",
+    "contact", "day", "month", "day_of_week", "duration", "campaign",
+    "pdays", "previous", "poutcome",
+    "emp.var.rate", "cons.price.idx", "cons.conf.idx", "euribor3m", "nr.employed",
+    "y"
+  )
+)
+
+summarize_extract <- function(df) {
+  tibble(
+    variable = names(df),
+    summary = vapply(df, column_summary, character(1))
+  )
+}
+
+variable_summary <- catalog %>%
+  left_join(summarize_extract(bank_full), by = "variable") %>%
+  left_join(summarize_extract(bank_add), by = "variable", suffix = c("_full", "_add")) %>%
+  mutate(
+    type = case_when(
+      variable == "y" ~ "binary",
+      variable %in% names(bank_full)[vapply(bank_full, is.numeric, logical(1))] |
+        variable %in% names(bank_add)[vapply(bank_add, is.numeric, logical(1))] ~ "numeric",
+      TRUE ~ "categorical"
+    ),
+    bank_full = if_else(is.na(summary_full), "not in this file", summary_full),
+    bank_additional = if_else(is.na(summary_add), "not in this file", summary_add)
+  ) %>%
+  dplyr::select(role, variable, type, bank_full, bank_additional)
+
+stopifnot(setequal(catalog$variable, union(names(bank_full), names(bank_add))))
+
+kable(
+  variable_summary,
+  col.names = c("Role", "Variable", "Type", "bank-full", "bank-additional"),
+  escape = FALSE,
+  caption = sprintf(
+    "Variable summaries on bank-full.csv (n = %s) and on bank-additional-full.csv after %d extra copies are removed (n = %s).",
+    format(nrow(bank_full), big.mark = ","),
+    n_extra_copies,
+    format(nrow(bank_add), big.mark = ",")
+  )
+)
+```
+
+<del>*bank-full.csv* has 45,211 contacts and no duplicate rows. The validation sample is every row of *bank.csv* (*n* = 4,521), and the training sample is the complement (*n* = 40,690). *bank-additional-full.csv* contributes 12 extra exact copies. After the copies are removed, 41,176 contacts remain. The validation sample is every row of *bank-additional.csv* (*n* = 4,119), and the training sample is the complement (*n* = 37,057). The difference in subscription proportions, training minus validation, is 0.0019 (SE 0.0050) on *bank-full* and 0.0035 (SE 0.0051) on the macroeconomic extract. The split table reports each proportion and binomial standard error.</del><!-- instead of putting what the graphic has in words, wrap up the concept of what the visual is suggesting. One or two sentences that state the point and wrap up the topic -->
+
+<del>The binomial standard error treats contacts as independent. No client identifier is present, so the standard error can understate the variance of the proportion. Every coefficient, penalty, component direction, and cutoff uses the training sample of the extract in the equation. Validation labels enter only the predictive comparison.</del><!-- What point are we making with this paragraph? Why is it needed? instead, lead the reader onto the next visual. Describe the process, method and decisions made in 2-3 sentences. -->
 
 ```{r exclusions}
 se_diff_full <- sqrt(se_prop(p_full_train, nrow(train_full))^2 + se_prop(p_full_valid, nrow(valid_full))^2)
@@ -301,9 +394,9 @@ stopifnot(
 )
 ```
 
-A prior-contact count of 0 in the *bank-full* training sample occurs only with previous outcome unknown. Five training contacts have previous outcome unknown and a positive count. The code *pdays* = −1 matches the zero count on every training row, so the pre-call equation omits *pdays* and keeps the count and the outcome factor. Credit default equals yes on 739 training contacts, 43 of whom subscribed. The equation also omits credit default and day of month. The training-AIC table shows that putting the three terms back does not improve the fit.
+<del>A prior-contact count of 0 in the *bank-full* training sample occurs only with previous outcome unknown. Five training contacts have previous outcome unknown and a positive count. The code *pdays* = −1 matches the zero count on every training row, so the pre-call equation omits *pdays* and keeps the count and the outcome factor. Credit default equals yes on 739 training contacts, 43 of whom subscribed. The equation also omits credit default and day of month. The training-AIC table shows that putting the three terms back does not improve the fit. </del> <!-- instead, wrap up what point the exclusion chunk is making. Then provide a conclusion sentence and segway into the next paragraph topic -->
 
-In the macroeconomic training sample, *pdays* = 999 is a sentinel and also occurs with a positive prior-contact count on 3,674 rows, so *pdays* is omitted. Credit default equals yes on 2 training contacts, with 0 subscriptions, and on 1 validation contact. The rows stay. Housing and personal loan equal unknown on the same 885 training contacts. Housing keeps the level. Personal loan unknown is recoded to no. A prior-contact count of 0 matches previous outcome nonexistent on every macroeconomic training row, so nonexistent is the reference level and the count stays in the equation.
+In the macroeconomic training sample, *pdays* = 999 is a {~~sentinel~>place holder for a null or unknown value~~} and also occurs with a positive prior-contact count on 3,674 rows, so *pdays* is omitted. Credit default equals yes on 2 training contacts, with 0 subscriptions, and on 1 validation contact. <del>The rows stay.</del> Housing and personal loan equal unknown on the same 885 training contacts. <del>Housing keeps the level.</del> Personal loan unknown is recoded to no.<!-- Why? --> <del>A prior-contact count of 0 matches previous outcome nonexistent on every macroeconomic training row, so nonexistent is the reference level and the count stays in the equation.</del> <!-- there should be a conclusion sentence here that supports the main topic of this paragraph -->
 
 Duration equals 0 on 3 training contacts in each extract, and the subscription count on the duration-zero rows is 0. The rows stay. The documentation shipped with the macroeconomic extract states that duration is unknown before the call and should be discarded when the model is meant to choose whom to contact.
 

@@ -11,7 +11,7 @@
 
 <meta name="author" content="Aaron Powell and Isabella Westlauer" />
 
-<meta name="date" content="2026-12-04" />
+<meta name="date" content="2026-12-06" />
 
 <title>Whom to Call for a Deposit</title>
 
@@ -2842,11 +2842,12 @@ border-radius: 0px;
 <h3 class="subtitle">MSDS 6372 · Applied Statistics: Inference and
 Modeling · Fall 2026</h3>
 <h4 class="author">Aaron Powell and Isabella Westlauer</h4>
-<h4 class="date">2026-12-04</h4>
+<h4 class="date">2026-12-06</h4>
 
 </div>
 
 
+<p>Full analysis and appendix <a href="https://github.com/PowellOnPoint/msds-6372-project2-bank-marketing" class="uri">https://github.com/PowellOnPoint/msds-6372-project2-bank-marketing</a></p>
 <pre class="r"><code>library(tidyverse)
 library(knitr)
 library(glmnet)
@@ -2940,7 +2941,6 @@ month_label &lt;- c(
   may = &quot;May&quot;, jun = &quot;June&quot;, jul = &quot;July&quot;, aug = &quot;August&quot;,
   sep = &quot;September&quot;, oct = &quot;October&quot;, nov = &quot;November&quot;, dec = &quot;December&quot;
 )</code></pre>
-<p>Full analysis and appendix <a href="https://github.com/PowellOnPoint/msds-6372-project2-bank-marketing" class="uri">https://github.com/PowellOnPoint/msds-6372-project2-bank-marketing</a></p>
 <div id="introduction" class="section level2">
 <h2>Introduction</h2>
 <p>Telephone marketing campaigns run by a Portuguese bank offered
@@ -2951,8 +2951,8 @@ binary and records whether the client subscribed.</p>
 <li>Interpretation. Exploratory analysis and a logistic regression on
 the training contacts identify factors associated with a client’s
 decision to subscribe.</li>
-<li>Prediction. A simple logistic regression is the baseline. Competing
-models are then compared on prediction metrics.</li>
+<li>Prediction. A simple logistic regression is used as a baseline.
+Competing models are then compared on prediction metrics.</li>
 </ol>
 <p>Exploratory displays and an additive logistic regression compare a
 pre-call equation with a completed-call equation that adds call
@@ -2963,8 +2963,8 @@ tree.</p>
 </div>
 <div id="data-exploration" class="section level2">
 <h2>Data Exploration</h2>
-<p>The contacts come from the Portuguese bank marketing study of Moro,
-Laureano, and Cortez (2011), <a href="https://doi.org/10.24432/C5K306" class="uri">https://doi.org/10.24432/C5K306</a>.</p>
+<p>Contacts come from a Portuguese bank marketing study, Moro, Laureano,
+and Cortez (2011), <a href="https://doi.org/10.24432/C5K306" class="uri">https://doi.org/10.24432/C5K306</a>.</p>
 <p><em>bank-full.csv</em> records 45,211 contacts, 16 explanatory
 variables (7 numeric and 9 categorical), and the binary response. The
 variables describe the client (age, job, marital status, education),
@@ -2975,13 +2975,14 @@ since the prior contact, the number of prior contacts, and the prior
 outcome).</p>
 <p><em>bank-additional-full.csv</em> records 41,188 contacts and 20
 explanatory variables. The file omits balance and day of month and adds
-the weekday and five social and economic indicators.</p>
-<p>Interpretation equations use <em>bank-full.csv</em>. Balance, the
-campaign count, and the prior outcome are quantities a campaign manager
-can read before the next call. Predictive comparisons use
-<em>bank-additional-full.csv</em>. The five indicators are the inputs
-for a principal-component score and for a check on whether a logistic
-regression remains competitive once the indicators are available.</p>
+weekday a call was made as well as five social and economic
+indicators.</p>
+<p>Interpretation equations use <em>bank-full.csv</em> since economic
+indicators are not within control of a banking company.<br />
+Predictive comparisons use <em>bank-additional-full.csv</em>. Five
+economic indicators are inputs for a principal-component score and for a
+check on whether a logistic regression remains competitive against
+unsupervised techniques.</p>
 <div id="data-cleaning" class="section level3">
 <h3>Data cleaning</h3>
 <pre class="r"><code>bank_full &lt;- read.csv(&quot;../Data/bank-full.csv&quot;, sep = &quot;;&quot;, stringsAsFactors = FALSE)
@@ -3107,7 +3108,8 @@ kable(split_summary, digits = 4, caption = &quot;Subscription proportion by extr
   abs(p_add_train - 0.1130) &lt; 5e-5,
   abs(p_add_valid - 0.1095) &lt; 5e-5
 )</code></pre>
-<p><em>bank-full.csv</em> has 45,211 contacts and no duplicate rows. The
+<del>
+<em>bank-full.csv</em> has 45,211 contacts and no duplicate rows. The
 validation sample is every row of <em>bank.csv</em> (<em>n</em> =
 4,521), and the training sample is the complement (<em>n</em> = 40,690).
 <em>bank-additional-full.csv</em> contributes 12 extra exact copies.
@@ -3117,7 +3119,8 @@ sample is every row of <em>bank-additional.csv</em> (<em>n</em> =
 The difference in subscription proportions, training minus validation,
 is 0.0019 (SE 0.0050) on <em>bank-full</em> and 0.0035 (SE 0.0051) on
 the macroeconomic extract. The split table reports each proportion and
-binomial standard error.</p>
+binomial standard error.
+</del>
 <p>The binomial standard error treats contacts as independent. No client
 identifier is present, so the standard error can understate the variance
 of the proportion. Every coefficient, penalty, component direction, and
