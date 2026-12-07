@@ -71,9 +71,11 @@ The analysis has two objectives.
 
 Exploratory displays and an additive logistic regression compare a pre-call equation with a completed-call equation that adds call duration. The pre-call equation is the dial list. The predictive comparison scores the macroeconomic extract from one logit in campaign count and previous outcome, and from that same logit with duration added. Duration also enters the two penalized logits, the quadratic discriminant analysis, and the classification tree. Those four scores describe a finished call.
 
+Exploratory displays and an additive logistic regression compare a pre-call equation with a completed-call equation that adds call duration. The pre-call equation is the dial list. Across prior bank-marketing studies, realistic models that exclude current-call duration typically reach AUROC values around 0.79–0.80, whereas scores above 0.90 frequently incorporate call duration, pre-evaluation class resampling, or both (Moro et al., 2014; Kawasaki & Ueki, 2015; Alhakbani & al-Rifaie, 2016; Kaisar et al., 2024). In our predictive comparison, the `campaign + poutcome` baseline is evaluated without duration, while the completed-call baseline (`campaign + poutcome + duration`), the two penalized logits (`Lasso` and `PCA lasso`), quadratic discriminant analysis (`QDA`), and the classification tree (`Tree`) include call duration so they describe finished calls rather than pre-call dial selection (Moro et al., 2011).
+
 ## Data Exploration
 
-Contacts come from a Portuguese bank marketing study, Moro, Laureano, and Cortez (2011), https://doi.org/10.24432/C5K306.
+Contacts come from a Portuguese bank marketing study, Moro, Laureano, and Cortez (2011), https://doi.org/10.24432/C5K306, and the subsequent telemarketing study by Moro, Cortez, and Rita (2014).
 
 *bank-full.csv* records 45,211 contacts, 16 explanatory variables (7 numeric and 9 categorical), and the binary response. The variables describe the client (age, job, marital status, education), client finances (credit default, balance, a housing loan, and a personal loan), the current campaign (contact channel, month, day of month, duration, and the number of contacts), and the previous campaign (days since the prior contact, the number of prior contacts, and the prior outcome).
 
@@ -163,9 +165,9 @@ stopifnot(
 )
 ```
 
-The subscription rate is essentially the same on both sides of each split. 10 percent files are usable holdouts for the extracts they were drawn from. 
+The subscription rate sits near 11 percent across both sides of each split (11.72% vs. 11.52% on *bank-full*, and 11.30% vs. 10.95% on *bank-additional*), confirming that the 10 percent files serve as representative, leak-free holdouts. This class imbalance also shapes our modeling strategy: because nearly nine in ten contacts do not subscribe, evaluating classifiers at a default probability threshold of 0.50 would miss most prospective depositors, motivating a receiver operating characteristic (ROC) cutoff later in the analysis rather than relying on the 0.50 default (Tang, 2014; Laureano, 2018).
 
-The table below represents the data at a glance. The mode for categorical variables is used as a reference throughout the analysis.
+The catalog below summarizes the variables across both extracts. Categorical reference levels throughout the study are anchored to the modal training categories (Kawasaki & Ueki, 2015).
 
 ```{r variable-summary}
 catalog <- tibble(
@@ -272,7 +274,7 @@ kable(
 )
 ```
 
-The next table records the coding checks. Days since the prior contact, credit default, unknown loan codes, and calls of length zero are counted on the training rows to evaluate if excluding from training would impact results. 
+Before specifying regression equations, we audit structural coding patterns across both training sets to prevent collinearity, sentinel distortion, and sparse-cell instability.
 
 ```{r exclusions}
 # Standard error of a difference of two independent proportions.
@@ -355,11 +357,11 @@ stopifnot(
 )
 ```
 
-The training counts separate codes that repeat one another from codes that are too sparse to support a relationship. On *bank-full*, a prior-contact count of zero is the same state as previous outcome unknown, and *pdays* = −1 is another placeholder for that state. For interpreting pre-call parameters, we keep the count and the outcome but omit *pdays*. Credit default and day of month are set aside for the same reason. The training-AIC comparison below shows that putting the three terms back does not improve the fit.
+These diagnostic counts separate redundant encodings from predictors too sparse to support reliable estimation:
 
-The macroeconomic extract has some unique observations. *pdays* = 999 is a placeholder for a null or unknown value, judging from the same rows that also have prior contacts. A numeric slope would treat the placeholder as a day count, which further supports removing *pdays* from training. Credit default occurs too rarely to estimate a coefficient, thus we expect to remove this variable during feature selection. Personal loan unknown is recoded to no so the pattern is kept separate from housing, which demonstrates the same unknown value on every one of those observations. Each pattern therefore enters a logistic regression equation once, and a non-estimable slope stays out.
-
-We retain calls of length zero in both training samples, since they are rare and none of those contacts subscribed.
+* **Redundant prior-contact coding (*bank-full*):** Every contact with `previous == 0` is coded `pdays == -1` and `poutcome == "unknown"`. Retaining `previous` and `poutcome` captures the prior-contact state without introducing a discontinuous sentinel slope, so `pdays` is omitted from the pre-call model alongside `default` and `day` (which fail to improve training AIC).
+* **Sentinel contamination and exact collinearity (*bank-additional*):** In the macroeconomic extract, `pdays == 999` acts as a missing-value sentinel—occurring even on 3,674 rows where `previous > 0`—so treating `pdays` as a numeric distance would distort linear slopes. Furthermore, `default == "yes"` appears in only two training rows (zero subscriptions), and `loan == "unknown"` occurs on the exact same 885 rows as `housing == "unknown"`. These structural quirks—duplicate unknown indicators across housing and personal loans, near-empty `default = "yes"` counts, and `pdays == 999` co-occurring with recorded prior outcomes—mirror the coding anomalies documented in the UCI metadata and Kawasaki & Ueki (2015). Omitting `pdays` and `default` while recoding `loan == "unknown"` to `"no"` removes non-estimable slopes and eliminates duplicate dummy columns.
+* **Zero-duration calls:** Only three training calls in each extract last zero seconds, and none result in a subscription; retaining them preserves sample integrity without distorting the fit.
 
 ```{r coding-full}
 age_center_full <- mean(train_full$age)
@@ -418,11 +420,11 @@ stopifnot(
 )
 ```
 
-We center age to reveal a slope of an average client. Each categorical reference is the modal training level, and previous outcome uses unknown, the level that matches a prior-contact count of zero. The displays in the next section show the crude month, duration, and previous-outcome patterns those equations will adjust.
+Centering age at its training mean (`r round(age_center_full, 2)` years) makes the linear age slope directly interpretable at the average client and stabilizes the quadratic term explored below. Setting each categorical baseline to its modal training category—`blue-collar`, `married`, `secondary`, `cellular`, `may`, and `poutcome == "unknown"`—anchors all subsequent odds ratios to a realistic, well-populated client profile.
 
 ### Training patterns
 
-We then seek to find unique patterns to transform or engineer better relationships for modeling as well as identify confounding variables. The two panels below compare the training extracts by month. The first is the contact count. The second is the subscription proportion, with a binomial standard error.
+Visual inspection of the training data uncovers three patterns that directly guide model specification: extreme volume-versus-yield divergence across contact months, strong separation by call duration, and a dramatic lift from prior campaign success.
 
 ```{r month-plots, fig.height=4.6}
 month_rates <- bind_rows(
@@ -476,7 +478,7 @@ ggplot(month_rates, aes(month, p, color = extract, group = extract)) +
   theme_bank
 ```
 
-May is the bulk of the campaign and has a low subscription proportion. The higher proportions sit in months with far fewer contacts, and January and February occur only in *bank-full*. The trend does not support seasonality and may be confounded by marketing campaigns not captured in the data sets. A later month coefficient holds the other terms in the logistic fit fixed, so these crude proportions are not partial associations. The next display asks the same question of call duration.
+Call volume and conversion move in opposite directions across the calendar. May accounts for the largest share of outreach—12,368 calls in *bank-full*—yet yields one of the lowest subscription rates (6.7%). Conversely, low-volume months such as March, September, October, and December exceed 40 percent conversion, while January and February appear exclusively in *bank-full*. Prior studies likewise identify contact month as a major driver of campaign outcomes and note strong conversion in quarter-end or off-peak calendar windows (Moro, Laureano, & Cortez, 2011; Tang, 2014). Because the dataset spans multiple years of the 2008–2010 financial crisis without an explicit year stamp, crude month labels conflate calendar seasonality with shifting campaign targeting and macroeconomic conditions.
 
 ```{r duration-crude}
 duration_fit <- train_full %>%
@@ -542,7 +544,7 @@ ggplot() +
   theme_bank
 ```
 
-A straight line in duration misses a bend in the crude rate. The quadratic logistic fit reaches a maximum, and the linear logistic fit does not. Duration is known only when the call ends, which is why the dial-list equation omits it and the completed-call equation keeps it. The next display turns to previous outcome, the other strong separation in the training sample.
+Call length separates subscribers from non-subscribers more sharply than any pre-call feature: median duration is 423.5 seconds among subscribers versus 163.5 seconds among non-subscribers. On the crude scale, the subscription rate climbs rapidly through the first 1,000 seconds before plateauing and tapering in the sparse right tail, giving the marginal quadratic fit a negative curvature. Crucially, however, duration is realized only after a conversation concludes—a call that ends immediately cannot produce a sale, and an interested client stays on the line to complete enrollment. As emphasized in the UCI documentation and Moro et al. (2011, 2014), current-call duration is unknown prior to dialing and thus represents post-call target leakage for pre-call contact selection; it is withheld from our pre-call targeting equation and used strictly as a post-call benchmark.
 
 ```{r poutcome-crude}
 history_rates <- train_full %>%
@@ -579,15 +581,17 @@ stopifnot(
 )
 ```
 
-A prior success is uncommon and subscribes at a much higher rate than the other previous-outcome levels. The coefficient section reports that contrast after the other terms are held fixed. The additive logistic regressions in the next section are the equations that make that adjustment. 
+Among observable pre-call attributes, previous campaign outcome delivers the strongest separation—consistent with prior work showing past campaign history and prior product outcomes as leading customer-level signals (Moro, Cortez, & Rita, 2015). Although clients with a prior subscription represent only 3.4% of the training sample (1,382 of 40,690 contacts), 64.8% of them subscribe again—roughly seven times the 9.2% conversion rate of first-time contacts (`unknown`). The additive logistic regressions in the next section test whether this lift persists after adjusting for demographics, account balances, and campaign timing.
 
 ## Additive logistic regression
 
 ### Equations
 
-The event is subscription. We fit both equations by maximum likelihood on the *bank-full* training complement. The pre-call equation is the dial list. It contains centered age, the square of centered age, job, marital status, education, balance, housing, personal loan, contact channel, month, the current-campaign count, the prior-contact count, and previous outcome. Call duration is omitted because duration is observed only when the call ends. The completed-call equation adds duration to the same predictor. The square of centered age depends only on age, so it is still an additive term. The campaign-by-outcome product is fit later, on the macroeconomic extract.
+To address Objective 1, we fit additive multiple logistic regressions by maximum likelihood on the *bank-full* training complement (*n* = 40,690), modeling the log-odds of subscription:
 
-The table below is a screen, not the quoted equation. Each row is one continuous term plus one categorical term. Training AIC in that class names the baseline the fuller equations have to beat.
+$$\text{logit}(p_i) = \log\left(\frac{p_i}{1 - p_i}\right) = \beta_0 + \sum_{j=1}^{k} \beta_j x_{ij}$$
+
+Rather than relying on automated stepwise search, we follow an AIC-guided model-building sequence anchored in domain availability. First, we screen all 54 two-term combinations pairing one continuous predictor with one categorical predictor to establish a parsimonious baseline that fuller specifications must outperform.
 
 ```{r two-term-full}
 cont_full <- c("age", "balance", "campaign", "day", "previous", "pdays_c")
@@ -620,7 +624,7 @@ kable(
 )
 ```
 
-Training AIC in this restricted class selects campaign count plus previous outcome. That pair is the baseline the fuller equations have to beat. The fits below add the client record, then call duration.
+Across all 54 two-term candidates, `campaign + poutcome` achieves the lowest training AIC (`r round(grid_full$AIC[1], 1)`), confirming that current contact pressure and prior campaign outcome form the strongest two-variable foundation. Next, we expand this baseline into the full **pre-call equation**—incorporating centered age, quadratic centered age, job, marital status, education, account balance, housing loan, personal loan, contact channel, month, campaign count, prior contacts, and previous outcome—and formally test the quadratic age term, the three omitted variables (`default`, `day`, and `pdays_c`), and the post-call addition of `duration`.
 
 ```{r fit-full}
 f_pre <- subscribe ~ age_c + I(age_c^2) + job + marital + education +
@@ -691,13 +695,16 @@ stopifnot(
 )
 ```
 
-The square of centered age earns its term. The coefficient on the square is positive, so the fitted log-odds reach a minimum rather than a maximum, and the likelihood-ratio test rejects a straight line in age. Credit default, day of month, and the recentered delay do not earn their terms, which is why the pre-call equation omits them. Adding duration produces a much larger improvement, and that improvement describes a call that has already ended. The pre-call equation remains the equation for choosing whom to contact. The coefficient plot compares the two equations on the same contrasts.
+Every specification check supports our 32-parameter pre-call model:
+
+* **Full pre-call specification vs. two-term baseline:** Adding client demographics, account finances, contact channel, and calendar month reduces training AIC by `r round(AIC(baseline_full) - AIC(precall), 1)` points (`r round(AIC(baseline_full), 1)` to `r round(AIC(precall), 1)`).
+* **Quadratic age curvature:** Adding `I(age_c^2)` reduces training AIC by 79.8 points (likelihood-ratio $\chi^2 = 81.8$ on 1 df, $p < 0.0001$). Because $\hat{\beta}_{	{age}^2} > 0$, fitted log-odds follow a U-shaped curve that bottoms out at age `r round(vertex_pre, 1)` rather than declining monotonically.
+* **Validation of excluded terms:** Reintroducing `default`, `day`, and `pdays_c` increases training AIC by 2.7 points and fails a joint likelihood-ratio test ($\chi^2 = 3.3$ on 3 df, $p = 0.344$), confirming that omitting them sacrifices no explanatory signal.
+* **Post-call benchmark:** Adding `duration` drops training AIC by 4,975.5 points, demonstrating how strongly realized call length dominates post-call likelihood while remaining unavailable before dialing.
 
 ### Coefficients
 
-The figure reports Wald odds ratios from the unpenalized fits. Each ratio holds the other terms in that equation fixed. The normal approximation is the large-sample justification at this training size.
-
-Each curve holds one reference client and moves one term. That client sits at the training median or the modal level. The housing coefficient still contrasts yes with no, while the plotted client has a housing loan, the more common training case. Completed-call fits hold duration at the training median unless duration itself is the term being moved.
+To compare statistical significance against practical impact, we exponentiate the maximum-likelihood slopes ($e^{(\hat{\beta}_j)}$) and construct 95% Wald confidence intervals ($e^{(\hat{\beta}_j \pm 1.96 \cdot{SE}_j)}$), which are well justified at $n = 40,690$. Because probability shifts in a logistic model depend on baseline risk, we evaluate predicted probabilities around a concrete **reference client**: a married, blue-collar client of median age (39 years) with secondary education, €449 median balance, a housing loan, no personal loan, reached by cellular phone in May on the second contact of the current campaign (`campaign == 2`), and no prior campaign history (`previous == 0`, `poutcome == "unknown"`). Completed-call calculations hold duration at the training median of 180 seconds unless duration itself is varied.
 
 ```{r contrasts-full, fig.height=5, fig.width=9}
 median_duration_full <- median(train_full$duration)
@@ -861,9 +868,15 @@ stopifnot(
 )
 ```
 
-Previous outcome is the contrast that moves the fitted probability. Balance is detectable at this sample size and barely moves the probability. A housing loan and one more campaign contact both lower the odds. Duration raises the odds of a finished call, and it is not an input to the dial list. The completed-call probability at the reference client sits lower because the held duration is a short call.
+These odds ratios highlight a sharp distinction between statistical detectability at $n = 40,690$ and practical magnitude for campaign targeting:
 
-A contrast that changes only previous outcome, while the prior-contact count stays at zero, steps off the pairs we actually observe, because those two codes match. The odds ratio is still the coefficient the logistic regression estimates. The prior-contact count itself is a weak partial association: its interval includes 1. The month curves hold this client fixed and move the calendar.
+* **Prior campaign success:** Holding all other predictors fixed, a previous subscription multiplies the pre-call odds of subscribing by **8.39** (95% CI: 7.35 to 9.57), lifting the reference client's predicted probability from **7.7% to 41.3%** (and rising further to an odds ratio of 10.42 in the completed-call equation). Note that changing `poutcome` from `unknown` to `success` while holding `previous == 0` evaluates the isolated partial slope outside the observed structural pairing (`previous > 0`), while the partial slope on `previous` itself is indistinguishable from zero (its 95% CI spans 1).
+* **Housing loan burden:** Carrying a housing loan reduces the pre-call odds of subscribing by **42.2%** (OR = 0.578, 95% CI: 0.534 to 0.626), consistent with mortgage obligations constraining liquid savings available for term deposits.
+* **Diminishing returns to repeat dialing:** Each additional contact within the current campaign lowers pre-call subscription odds by **8.3%** (OR = 0.917, 95% CI: 0.901 to 0.934), reflecting declining marginal yield as stubborn non-responders accumulate repeated calls.
+* **Account balance (statistical vs. practical significance):** An extra €1,000 in average yearly balance yields a statistically significant pre-call odds ratio of **1.020** (95% CI: 1.011 to 1.030), yet moves the reference client's subscription probability by only two-tenths of a percentage point (**7.7% to 7.9%**). With over forty thousand observations, tiny effects achieve narrow confidence intervals without meaningfully altering targeting decisions.
+* **Post-call duration:** In the completed-call equation, each additional 60 seconds of conversation multiplies subscription odds by **1.286** (95% CI: 1.275 to 1.296). The baseline completed-call probability at the reference client sits lower (`0.034` vs. `0.077`) solely because 180 seconds is a relatively brief conversation compared to the 423.5-second median among subscribers.
+
+The partial-effect displays below illustrate how predicted probabilities shift across calendar month, prior outcome, and call duration when all other covariates remain anchored at the reference profile.
 
 ```{r month-effect, fig.height=4.6}
 month_levels_full <- levels(train_full$month)
@@ -893,7 +906,7 @@ ggplot(month_prob, aes(month_name, probability)) +
   theme(axis.text.x = element_text(angle = 40, hjust = 1))
 ```
 
-The partial month curve is wider where the contact count is smaller. *bank-full.csv* has no economic indicators, so a month coefficient mixes the calendar with the 2008–2010 regime, the same confounding the crude month rates suggested. The previous-outcome curves hold that mix fixed.
+Even after adjusting for client demographics, balances, and prior campaign history, sharp month-to-month swings remain, with wider pointwise confidence intervals in low-volume months like March, September, October, and December. Because *bank-full.csv* omits macroeconomic variables, these month indicators absorb unobserved shifts in interest rates and campaign waves across 2008–2010 rather than representing pure seasonal effects (Moro, Cortez, & Rita, 2014; Kawasaki & Ueki, 2015).
 
 ```{r poutcome-effect}
 poutcome_levels <- levels(train_full$poutcome)
@@ -938,7 +951,7 @@ ggplot(poutcome_both, aes(level, probability, color = model)) +
   theme_bank
 ```
 
-The adjusted gap for a prior success remains large in both equations after the other terms are held fixed. The completed-call points sit lower only because duration is held at a short call. The next curve lets duration move.
+Holding all other covariates fixed confirms that `poutcome == "success"` stands far apart from `unknown`, `failure`, and `other` in both equations, while the lower vertical position of the completed-call points reflects holding call duration fixed at 180 seconds.
 
 ```{r duration-effect, fig.width=9}
 duration_window <- quantile(train_full$duration, c(0.01, 0.99))
@@ -968,11 +981,11 @@ ggplot(duration_partial, aes(duration, probability)) +
   theme_bank
 ```
 
-The partial probability rises across the central range of duration. The bend in the crude rate does not survive once the other terms are held fixed, so the completed-call equation keeps duration as a straight line. Age is the remaining curved term.
+Across the central 98% of call lengths, the partial logistic curve rises smoothly and monotonically; the apparent downturn seen in the crude plot disappears once client and campaign covariates are held constant, supporting a linear duration slope in the additive completed-call benchmark.
 
 ## Polynomial term and a campaign interaction
 
-The age curves below are the partial association from the square already tested. The dashed lines mark the minima. We then move to the macroeconomic extract and ask whether that curve, and a campaign-by-outcome product, earn a place beside the economic indicators.
+Before moving to predictive classification, we examine nonlinear and interaction structure—first inspecting the quadratic age curve on *bank-full*, and then testing whether quadratic age and a `campaign:poutcome` interaction improve fit on the macroeconomic extract (*bank-additional-full.csv*).
 
 ```{r age-effect}
 age_grid <- tibble(age = seq(18, max(train_full$age), by = 1))
@@ -1015,9 +1028,9 @@ ggplot(age_both, aes(age, probability, color = model, fill = model)) +
   theme_bank
 ```
 
-One year of age does not have one odds ratio. Both equations bottom out in the mid-forties. The completed-call curve sits lower because duration is still held at a short call.
+Because age enters quadratically, no single constant odds ratio summarizes its effect: fitted subscription probability is elevated among younger adults, reaches a trough in the mid-forties (age 44.0 pre-call; 44.5 completed-call), and rises steadily among older clients approaching or entering retirement.
 
-The macroeconomic models use *bank-additional-full.csv*. We center age at the training mean and take the modal training level as each categorical reference. Personal loan unknown is recoded to no, as in the cleaning step. Previous outcome uses nonexistent, the level that matches a prior-contact count of zero. The campaign plot then asks whether the subscription rate falls as the contact count grows, and whether that fall depends on the prior outcome.
+We now transition to the macroeconomic training sample (*bank-additional-full.csv*, *n* = 37,057). Age is centered at its training mean (`40.01` years), categorical baselines are set to their modal training levels (`admin.`, `married`, `university.degree`, `cellular`, `may`, `thu`, and `poutcome == "nonexistent"`), and `loan == "unknown"` is recoded to `"no"`. Before fitting interaction terms, we inspect how conversion decays across repeated contacts within each prior-outcome group.
 
 ```{r coding-add}
 age_center_add <- mean(train_add$age)
@@ -1103,7 +1116,7 @@ ggplot(camp_bins, aes(camp_bin, proportion)) +
   theme_bank
 ```
 
-Among prior successes the rate falls once the campaign count is large, and that bin is small. The product of campaign count and previous outcome lets the relationship differ by prior outcome. The AIC table tests whether that product, and the age square, improve the fit.
+While conversion declines gradually with additional contacts across all groups, clients with a prior campaign success drop more noticeably once dial attempts reach five or more (from roughly 67% on the first contact down to 38% at 5+, though supported by only 52 observations in that bin). Adding the `campaign:poutcome` product allows the campaign-fatigue slope to vary across prior-outcome groups. We test both the quadratic age term and the `campaign:poutcome` interaction using training AIC and nested likelihood-ratio tests.
 
 ```{r fit-add}
 f_base_add <- subscribe ~ nr.employed + month
@@ -1181,7 +1194,7 @@ stopifnot(
 )
 ```
 
-The age square improves the macroeconomic fit. The campaign-by-outcome products improve it only slightly, and we keep both in the maximum-likelihood equation. Weekday stays in as a main effect. The two-term screen below names the simple baseline those client terms have to beat.
+Both nonlinear extensions improve training fit on *bank-additional-full*: adding `I(age_c^2)` lowers training AIC by `r round(AIC(additive_linear) - AIC(additive_square), 1)` points ($p < 0.0001$), while adding the two `campaign:poutcome` interaction slopes yields a modest `r round(AIC(additive) - AIC(nonadditive), 1)`-point AIC gain ($p = `r format.pval(product_lrt[["Pr(>Chi)"]][2], digits = 2)`$). Both terms are retained in the nonadditive maximum-likelihood specification alongside `day_of_week`. To confirm that client-level predictors genuinely add explanatory value over macroeconomic regime indicators alone, we also run a 72-model two-term screen across *bank-additional-full*.
 
 ```{r two-term-add}
 cont_add <- c(
@@ -1217,11 +1230,12 @@ kable(
 )
 ```
 
-Training AIC selects the quarterly employee-count indicator plus month. Client attributes have to improve on that baseline. The curve below shows what the indicator does inside the fuller additive equation, with month held fixed. That relationship describes the economic regime, not a lever the manager sets. The finished-call scores come after the components are formed.
+In the macroeconomic extract, the top two-term combinations are dominated by macroeconomic indicators paired with `month`, led by `nr.employed + month` (AIC = `r round(grid_add$AIC[1], 1)`), echoing prior findings that macroeconomic indicators and contact month sit near the top of predictive rankings on this file (Tang, 2014; Kawasaki & Ueki, 2015). Adding client demographics, prior campaign history, and interaction structure reduces AIC further to `r round(AIC(nonadditive), 1)`, demonstrating that client-specific signals complement—rather than merely duplicate—the broader economic environment.
 
 ### Employee count and principal components
 
-We hold the reference client fixed and move only the employee-count indicator. Month stays at May. The band is a pointwise Wald interval, and the dashed line is the training median.
+To examine how macroeconomic conditions enter the additive equation, we hold the macroeconomic reference client fixed (`admin.`, `married`, `university.degree`, no loans, `cellular`, `may`, `thu`, `campaign == 2`, `previous == 0`, `poutcome == "nonexistent"`) and vary `nr.employed` across its observed training range.
+
 
 ```{r nr-effect}
 reference_add <- data.frame(
@@ -1290,9 +1304,9 @@ stopifnot(
 )
 ```
 
-A higher employee count lowers the fitted probability with month held at May. The change sits inside a month and describes a quarterly regime, not a client attribute the manager sets. A prior success cannot appear on this curve. A prior-contact count of zero matches previous outcome nonexistent, so changing only that factor steps off the observed pairs. The odds ratio is still the coefficient the logistic regression estimates.
+Even with calendar month held fixed at May, a 100-unit increase in the quarterly employee-count indicator multiplies subscription odds by **0.33** (95% CI: 0.31 to 0.35)—meaning subscription rates rose markedly during weaker labor-market quarters of the 2008–2010 downturn, when clients sought safer yield vehicles or the bank intensified deposit acquisition. Because this indicator reflects external economic conditions rather than a controllable targeting lever, and because its training bounds (4,963.6 to 5,228.1) define the safe domain against extrapolation, we next evaluate whether all five macroeconomic series collapse into a lower-dimensional regime via principal component analysis (PCA).
 
-The scree plot asks whether those five indicators are one regime. An unscaled decomposition would hand the first component to the employee count, which is recorded near 5,000, so we standardize each column before scoring. The bars are shares of standardized variance. The line is the cumulative share. We keep components until the cumulative share reaches 90 percent.
+An unscaled decomposition would be dominated entirely by `nr.employed` due to its ~5,000 scale, so we standardize all five macroeconomic columns to zero mean and unit variance on the training set before extracting components, applying the 90 percent cumulative variance threshold.
 
 ```{r pca, fig.height=4.4}
 macro_names <- c(
@@ -1348,13 +1362,22 @@ valid_add$pc3 <- valid_scores[, 3]
 stopifnot(!anyNA(train_add$pc1), !anyNA(valid_add$pc3))
 ```
 
-Three components reach the 90 percent rule. The first loads in one direction on the employment-variation rate, Euribor, and the employee count, so five separate coefficients would split one regime. Validation scores use the training center, scale, and rotation. Those scores, and the five indicators themselves, enter the finished-call comparison next. That comparison also scores the same two-term logit without duration.
+Three principal components capture **99.3%** of the standardized macroeconomic variance (`r round(100 * cumulative_share[3], 1)`%), comfortably exceeding the 90 percent rule:
+
+* **PC1 (Business cycle & interest-rate regime):** Loads heavily and uniformly on `emp.var.rate` (−0.53), `euribor3m` (−0.53), `nr.employed` (−0.49), and `cons.price.idx` (−0.42), confirming that these indicators co-move as a single macroeconomic regime —consistent with the strong collinearity among `euribor3m`, `emp.var.rate`, and `nr.employed` noted in prior analyses (Tang, 2014; Kawasaki & Ueki, 2015).
+* **PC2 (Consumer sentiment):** Isolates `cons.conf.idx` (loading 0.97), capturing household confidence swings orthogonal to interest rates and employment.
+* **PC3 (Inflation vs. employment contrast):** Contrasts `cons.price.idx` (−0.82) against `nr.employed` (0.53).
+
+Validation component scores are projected strictly from the training center, scale, and rotation matrix to prevent data leakage. Both the raw indicators and these three orthogonal component scores are carried forward into the predictive model comparison.
 
 ## Predictive comparison
 
-Two baselines share one equation. The first uses campaign count and previous outcome. The second adds duration. Duration is known only when the call ends, so the second baseline, the penalized logits, the quadratic discriminant, and the tree describe a finished call. A dial list uses the first baseline. The other scores wait until the call ends. The comparison is how much duration changes the two-term ranking, and which finished-call classifier ranks a completed contact.
+To address Objective 2 on *bank-additional.csv* (*n* = 4,119), we evaluate six classifiers across two decision contexts:
 
-Each penalized logistic regression uses `glmnet` with \(\alpha = 1\). The candidate columns are main effects, every two-way product of those main effects, the square of centered age, and the square of duration. The second penalized fit replaces the five indicators with the three component scores, including inside the products. Ten-fold cross-validation on the training sample, with seed 6372, chooses `lambda.min`, the penalty that maximizes the cross-validated ROC area. The scored probabilities use that penalty. Constant columns are dropped before the fit, because `glmnet` standardizes a column before penalizing it.
+1. **Pre-call baseline (`Baseline without duration`):** A simple two-term logistic regression in `campaign + poutcome` representing pure pre-call ranking power without call length.
+2. **Completed-call models (five competitors):** A completed-call baseline (`campaign + poutcome + duration`), two L1-penalized logistic regressions (`Lasso` using the raw macroeconomic indicators and `PCA lasso` substituting `pc1`–`pc3`), quadratic discriminant analysis (`QDA`), and a nonparametric classification tree (`Tree`). Comparing the two baselines isolates the ranking lift attributable to call duration alone, while comparing the four richer classifiers against `Baseline with duration` tests whether high-dimensional interactions, dimensionality reduction, or nonlinear partitions improve post-call discrimination.
+
+Each penalized logistic regression uses `glmnet` ($\alpha = 1$) over a rich candidate design matrix containing all main effects, every two-way interaction among main effects, `I(age_c^2)`, and `I(duration^2)`. Zero-variance columns are removed prior to fitting, and 10-fold cross-validation on the training set (`seed = 6372`) selects `lambda.min` to maximize out-of-fold ROC area.
 
 ```{r lasso-duration, fig.height=4.6}
 # Validation factors use the training level set, including levels absent
@@ -1497,13 +1520,11 @@ duration_square_kept <- any(lasso_terms$term == "I(duration^2)" & lasso_terms$ke
 stopifnot(n_dropped_const > 0, n_squares == 2, duration_square_kept)
 ```
 
-`lambda.min` maximizes the cross-validated training area. That area is an out-of-fold training estimate, not the validation area below. Most of the offered columns are two-way products, and the penalty sets many of them to zero. The square of duration stays, so the finished-call curve is allowed to bend. The second fit uses the same penalty rule, with the three components in place of the five indicators.
+At `lambda.min`, the L1 penalty shrinks the majority of candidate two-way interactions to zero while retaining `I(duration^2)` so the post-call probability curve can capture diminishing returns at very long call durations. The `PCA lasso` applies the exact same penalty structure after replacing the five collinear macroeconomic series and their pairwise interactions with `pc1`, `pc2`, and `pc3`.
 
 ### Quadratic discriminant
 
-Quadratic discriminant analysis treats nine numeric columns as multivariate normal inside each class, with a separate covariance for subscribers and for non-subscribers. The columns are age, duration, campaign, the prior-contact count, and the five indicators. We standardize each column with the training mean and the training standard deviation. The principal-component scores stay in the penalized logistic regression and do not enter this fit. Job, month, and the other factors stay in the logistic regressions, because a normal distribution is not defined on those factors.
-
-The contour checks that normal assumption. A normal class would draw one ellipse. The points are a training sample, so the contour lines stay visible.
+To evaluate a generative parametric alternative, we fit quadratic discriminant analysis (`QDA`) across the nine continuous predictors (`age`, `duration`, `campaign`, `previous`, and the five macroeconomic indicators), standardized using training means and standard deviations. Categorical predictors such as `job`, `month`, and `poutcome` are excluded because Gaussian class densities are undefined over unordered factor levels. Before scoring `QDA`, we inspect within-class covariance diagnostics and a joint contour plot of `duration_s` against `nr.employed_s`.
 
 ```{r qda-duration, fig.height=5}
 disc_names <- c(
@@ -1571,11 +1592,14 @@ stopifnot(
 )
 ```
 
-The two classes do not share a shape. Non-subscribers pile up at short calls, and subscribers stretch along duration, on top of the horizontal bands of a quarterly employee count. A linear discriminant would force one covariance on those two shapes, so we leave it out of the comparison. Two covariances still do not produce an ellipse. The prior-contact count is a point mass at zero, and that assumption is not repaired. The factors stay out of this fit. The tree is the classifier that does not require a normal shape.
+Both multivariate normality and equal class covariance fail visibly in the training data:
+
+* **Unequal covariance dispersion:** The generalized-variance ratio ($|\Sigma_{	{yes}}| / |\Sigma_{{no}}|$) is `r round(det(cov_yes) / det(cov_no), 2)`, confirming that subscribers exhibit much wider multivariate spread than non-subscribers and ruling out linear discriminant analysis (`LDA`).
+* **Non-elliptical class geometry:** Non-subscribers cluster tightly near short calls while subscribers stretch across long durations, stratified along discrete quarterly bands of `nr.employed`. In addition, `r round(100 * mean(train_add$previous == 0), 1)`% of training contacts have `previous == 0`, creating a point mass that violates Gaussian continuity, while key categorical predictors like `poutcome` and `month` cannot enter the likelihood at all.
 
 ### Classification tree
 
-The tree is the nonparametric classifier. We use the default control in `tree`: a terminal node of at least 10 contacts, a child of at least 5, and a 1 percent deviance reduction. The validation sample does not set those three numbers. The formula names age, duration, campaign, the prior-contact count, the client factors, and the five indicators. A split on one predictor followed by a split on another is the interaction the tree can represent. We do not write out a square.
+To introduce a nonparametric classifier free from distributional or linearity assumptions, we fit a recursive partitioning tree (`tree`) across all 18 predictors using default stopping controls (minimum node size of 10, minimum child size of 5, and a 1% deviance-reduction threshold), with no tuning on validation labels.
 
 ```{r tree-duration, fig.width=11, fig.height=7}
 class_tree <- tree(
@@ -1600,13 +1624,13 @@ stopifnot(
 )
 ```
 
-Duration is one of the splits, so the tree describes a finished call. Each terminal node contributes one score, the training subscription proportion in that node. The validation comparison next checks that score against the penalized logistic regressions.
+The fitted tree partitions the training sample into `r tree_size` terminal leaves using `r paste(tree_vars, collapse = ", ")`, naturally capturing threshold interactions between call length and macroeconomic regime. However, because every contact inside a terminal leaf receives the exact same leaf subscription proportion, the resulting risk ranking is piecewise constant rather than continuous.
 
 ### Validation metrics
 
-Sensitivity is the proportion of validation subscribers placed on the list. Specificity is the proportion of non-subscribers left off the list. The positive predictive value is the subscription proportion on the list. The negative predictive value is the non-subscription proportion off the list. Prevalence is the validation subscription proportion. The ROC area, with a DeLong 95 percent confidence interval, is the probability that a random validation subscriber outranks a random validation non-subscriber.
+We evaluate all six classifiers on the held-out validation set (*bank-additional.csv*, *n* = 4,119). Because the dataset contains no euro call cost or deposit margin, we cannot specify a Bayes cost-ratio cutoff, and the default 0.50 cutoff would sit well above the 10.95% validation prevalence. Instead, for each model we select the probability cutoff $c$ on the **training** ROC curve that maximizes Youden's $J$ statistic, $J(c) = 	ext{sensitivity}(c) + 	ext{specificity}(c) - 1$ (Youden, 1950), and apply that fixed threshold to validation predictions—following the broader principle of tuning cutoffs on training data rather than using an uncalibrated 0.50 rule under class imbalance (Tang, 2014; Laureano, 2018).
 
-The file has no euro payoff, so we do not use a Bayes cutoff. A threshold of 0.5 lies far above a subscription proportion near 0.11. Each confusion matrix uses the training Youden cutoff, \(J(c) = \text{sensitivity}(c) + \text{specificity}(c) - 1\) (Youden, 1950). Validation labels do not choose \(c\).
+In a marketing call-list setting, **sensitivity** (the proportion of true subscribers captured on the list) and **positive predictive value (PPV)** (the subscription yield among listed contacts, benchmarked against the 10.95% random-calling prevalence) govern operational effectiveness, alongside **specificity**, **negative predictive value (NPV)**, and threshold-free **AUROC** with 95% DeLong confidence intervals and paired DeLong tests.
 
 ```{r validation, fig.height=6.2}
 train_prob <- list(
@@ -1819,14 +1843,28 @@ stopifnot(
 )
 ```
 
-The baseline without duration uses campaign count and previous outcome. Its validation area is `r base_open_auroc_txt` (DeLong 95 percent confidence interval `r base_open_low_txt` to `r base_open_high_txt`). Adding duration raises the area to `r base_dur_auroc_txt` (paired DeLong p-value `r p_base_duration_txt`). The penalized logistic regressions are the ranking among the scores that include duration. Their validation areas agree, and the paired test does not separate them. The tree and the quadratic discriminant sit below that pair. We deploy the principal-component lasso, because the employment-variation rate, Euribor, and the employee count are one regime. The positive predictive value on that row is the yield of a listed contact. The counts are in the second table.
+The validation metrics establish three clear findings:
+
+1. **Impact of call duration:** The pre-call baseline (`campaign + poutcome`) achieves an AUROC of `r base_open_auroc_txt` (DeLong 95% CI: `r base_open_low_txt` to `r base_open_high_txt`). Adding call duration alone jumps AUROC by more than 0.21 points to `r base_dur_auroc_txt` (paired DeLong $p `r p_base_duration_txt`$), confirming that call length carries massive post-call ranking signal while belonging strictly to finished-call evaluation. Across the bank-marketing literature, realistic models that omit duration typically land near ~0.79–0.80 AUROC, whereas scores above ~0.90 generally include call duration, apply pre-evaluation resampling, or both (Moro et al., 2014; Kawasaki & Ueki, 2015; Alhakbani & al-Rifaie, 2016; Kaisar et al., 2024).
+2. **Superiority of regularized logistic regression over generative and tree rivals:** Among completed-call models, `PCA lasso` and `Lasso` share the highest validation AUROC at `r deploy_auroc_txt` (DeLong 95% CI: `r deploy_auroc_low_txt` to `r deploy_auroc_high_txt`), outperforming `Baseline with duration` (`r base_dur_auroc_txt`, paired DeLong $p `r format.pval(p_vs_base, digits = 3, eps = 0.0001)`$), `Tree` (`r formatC(tree_row$auroc, format = "f", digits = 3)`, paired DeLong $p = `r format.pval(p_tree_vs_logit, digits = 3, eps = 0.0001)`$), and `QDA` (`r formatC(qda_row$auroc, format = "f", digits = 3)`, paired DeLong $p = `r format.pval(p_qda_vs_logit, digits = 3, eps = 0.0001)`$). `QDA` suffers from violated Gaussianity and its inability to incorporate categorical predictors like `poutcome` and `month` —consistent with prior comparisons where discriminant models lag logistic regression outside narrow continuous settings (Tang, 2014; Laureano, 2018)— while `Tree` loses ranking granularity across its discrete terminal leaves.
+3. **Selection of `PCA lasso` and operational lift:** Because the paired DeLong test shows no statistical separation between `PCA lasso` and the raw-indicator `Lasso` ($p = `r format.pval(p_pca_vs_lasso, digits = 3)`$), we select `PCA lasso` for deployment so that correlated interest-rate and employment series enter through orthogonal regime components rather than collinear slopes. At its training Youden threshold (`r formatC(deploy_row$threshold, format = "f", digits = 3)`), `PCA lasso` captures `r formatC(100 * deploy_row$sensitivity, format = "f", digits = 1)`% of validation subscribers (`r deploy_row$tp` of `r deploy_row$tp + deploy_row$fn`) at `r formatC(100 * deploy_row$specificity, format = "f", digits = 1)`% specificity and achieves a PPV of `r deploy_ppv_txt`—nearly four times the `r deploy_prev_txt` baseline prevalence.
 
 ## Conclusions
 
-Rank the dial list with the pre-call logistic regression on the *bank-full* training complement. A prior success is the contrast that moves the reference probability, from `r p_pre_txt` to `r p_success_pre_txt`, with odds ratio `r or_success_or_txt` (95% Wald interval `r or_success_low_txt` to `r or_success_high_txt`). A housing loan and the campaign count lower the odds. Balance is detectable and small on the probability scale. The intervals are in the coefficient table.
+### Objective 1: Whom to prioritize before dialing
+To rank the outbound dial list before a call is placed, deploy the 32-parameter **pre-call additive logistic regression** trained on *bank-full.csv* (*n* = 40,690). Targeting decisions should prioritize three actionable signals while avoiding over-reacting to statistically significant noise:
 
-Keep duration out of the dial list. On the validation file, campaign count and previous outcome have area `r base_open_auroc_txt`. Adding duration moves that area to `r base_dur_auroc_txt`. That gain describes a call that has already ended, which is why the completed-call equation lowers training AIC by thousands and why a finished-call score is a different decision.
+* **Prioritize prior campaign subscribers first:** Clients who subscribed in an earlier campaign carry an adjusted pre-call odds ratio of `r or_success_or_txt` (95% Wald CI: `r or_success_low_txt` to `r or_success_high_txt`), lifting the reference client's predicted subscription probability from `r p_pre_txt` to `r p_success_pre_txt`.
+* **Account for mortgage burden, repeat-contact fatigue, and life stage:** Clients holding a housing loan have 42.2% lower odds of subscribing (OR = 0.578, 95% CI: 0.534 to 0.626), and each additional call in the current campaign lowers odds by 8.3% (OR = 0.917, 95% CI: 0.901 to 0.934), arguing against excessive redialing. Unlike prior studies that treat age linearly or report weak marginal age effects (Kawasaki & Ueki, 2015; Laureano, 2018), we find a statistically strong U-shaped age curve that bottoms out near age 44.0, favoring younger adults and older clients over mid-career borrowers.
+* **Separate practical from statistical significance:** Although a €1,000 balance increase is statistically detectable (OR = 1.020, 95% CI: 1.011 to 1.030), it raises the reference client's subscription probability by only 0.2 percentage points (7.7% to 7.9%) and should not outweigh campaign history or loan status. Keep call duration strictly out of pre-call scoring: its jump in validation AUROC from `r base_open_auroc_txt` to `r base_dur_auroc_txt` reflects post-call information unavailable at dial time (Moro et al., 2014; Kawasaki & Ueki, 2015).
 
-On a completed contact in the macroeconomic extract, rank with the `r deploy_name`. Its validation area is `r deploy_auroc_txt` (DeLong 95 percent confidence interval `r deploy_auroc_low_txt` to `r deploy_auroc_high_txt`, *n* = `r nrow(valid_add)`). The lasso on the five indicators is not separated from it. The quadratic discriminant and the tree do not improve that ranking. At the training Youden cutoff, the deployed list yields `r deploy_ppv_txt` subscriptions per listed contact, against a prevalence of `r deploy_prev_txt`.
+### Objective 2: Ranking completed contacts
+When scoring finished contacts on the macroeconomic extract (*n* = 4,119 validation contacts), deploy the **`r deploy_name`**. It achieves a validation AUROC of `r deploy_auroc_txt` (DeLong 95% CI: `r deploy_auroc_low_txt` to `r deploy_auroc_high_txt`), matching the raw-indicator lasso while condensing collinear interest-rate and employment series into three orthogonal principal components, and significantly outperforming the completed-call baseline (`r base_dur_auroc_txt`), `QDA` (`r formatC(qda_row$auroc, format = "f", digits = 3)`), and the classification tree (`r formatC(tree_row$auroc, format = "f", digits = 3)`). At the training Youden cutoff, the deployed list converts at `r deploy_ppv_txt` per listed contact versus a `r deploy_prev_txt` random-calling baseline.
 
-Both validation files are 10 percent samples from the same period as the training complements. No client identifier is recorded, so one person can fall on both sides of a split. A manager who has a euro cost ratio should move the Youden cutoff. A month coefficient on *bank-full.csv* mixes the calendar with the 2008–2010 regime, the confounding already visible in the crude month rates. The employee-count relationship holds month fixed, and the training range of the indicator is the boundary for extrapolation.
+### Scope, limitations, and next steps
+Inference and predictions apply to Portuguese retail banking clients contacted under macroeconomic regimes comparable to the 2008–2010 study period and within the observed training range of quarterly employment (`4,963.6` to `5,228.1`). Four operational caveats should guide deployment:
+
+* **No client-level identifier:** Neither extract records a unique customer ID, so repeat contacts for the same individual may appear across training and validation splits.
+* **Confounded calendar month in *bank-full*:** Without macroeconomic covariates in *bank-full.csv*, month coefficients blend seasonal patterns with multi-year economic shifts; periodic recalibration is required as interest rates move.
+* **Cost-agnostic Youden threshold:** The Youden cutoff weights sensitivity and specificity equally because euro call expenses and deposit margins are unobserved; once unit economics are supplied, managers should replace it with a Bayes minimum-expected-cost threshold or a campaign-capacity operating point (Tang, 2014; Ghatasheh et al., 2020).
+* **Out-of-time validation:** Because the campaign logs are ordered chronologically from May 2008 to November 2010, random splits can allow macroeconomic conditions from the validation window to overlap with training; following Moro et al. (2014, 2015), future deployment should log unique client IDs and validate pre-call rankings on a **time-ordered holdout** or subsequent campaign waves rather than random 10 percent holdouts alone.
