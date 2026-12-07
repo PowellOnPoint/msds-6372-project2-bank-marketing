@@ -17,7 +17,8 @@ Project 2/
 │   ├── bank-additional.csv            # 4,119 rows; 10% sample of bank-additional-full.csv
 │   └── bank-additional-names.txt
 ├── Dev/                               # drafts
-├── Docs/                              # pre-production writeups
+├── Docs/                              # Rubrick & Literature Review
+├── Review/                            # pre-production writeups
 ├── README.md
 └── msds-6372-project2-bank.Rproj
 ```
@@ -43,7 +44,7 @@ A Portuguese bank ran telephone campaigns, from May 2008 through November 2010, 
 
 | Step | Pipeline stage | Status | Deadline | Notes | 
 |---|---|---|---|---|
-| 1 | Ingest & Tidy | In Progress| Friday, Nov 13, 2026 | Determine train/test split, null/duplicate check, chose dataset, cleaning summary|
+| 1 | Ingest & Tidy | Complete | Friday, Nov 13, 2026 | Determine train/test split, null/duplicate check, chose dataset, cleaning summary|
 | 2 | Literature Review | Complete | Tuesday, Nov 17, 2026 | https://bank-marketing-literature-review-msds-rypg.pages.grok.bot/ |
 | 3 | Exploratory Data Analysis | Complete | Tuesday, Nov 17, 2026 | Practical vs statistical significance of important factors, plots, PCA determination |
 | 4 | Model: Objective 1 | Complete | Tuesday, Nov 24, 2026 | Additive models. Baseline: one continuous coefficient, one categorical coefficient for Obj 2. Interpretation: more additive terms if necessary, with confidence intervals. AIC determination. |
