@@ -1,14 +1,17 @@
 ---
 title: "Whom to Call for a Deposit"
+subtitle: |
+  \begin{center}
+  Master of Science in Data Science, Southern Methodist University \\
+  \textit{Applied Statistics: Inference and Modeling, Fall 2026}
+  \end{center}
 author: "Aaron Powell and Isabella Westlauer"
-date: "`r Sys.Date()`"
 output:
   pdf_document:
     toc: true
     toc_depth: 3
     latex_engine: xelatex
     dev: cairo_pdf
-subtitle: 'MSDS 6372 · Applied Statistics: Inference and Modeling · Fall 2026'
 ---
 
 ```{r setup, include=FALSE}
@@ -817,8 +820,7 @@ contrasts_full$contrast <- factor(contrasts_full$contrast, levels = rev(contrast
 kable(
   contrasts_full %>% arrange(contrast, model),
   digits = 3,
-  col.names = c("Contrast", "Equation", "Odds ratio", "95% Wald low", "95% Wald high"),
-  caption = "Wald odds ratios. Other terms are held at the reference client. Duration is in the completed-call equation only."
+  col.names = c("Contrast", "Equation", "Odds ratio", "95% Wald low", "95% Wald high")
 )
 
 ggplot(contrasts_full, aes(contrast, odds_ratio, color = model)) +
@@ -918,7 +920,7 @@ ggplot(month_prob, aes(month_name, probability)) +
   scale_y_continuous(labels = scales::percent) +
   labs(
     title = "Pre-call fitted subscription probability by month",
-    subtitle = "Other covariates fixed at the reference client. Intervals are pointwise Wald intervals.",
+    subtitle = "Other covariates fixed at the reference client. Pointwise Wald intervals.",
     x = NULL, y = "Fitted probability of subscription"
   ) +
   theme_bank +
@@ -963,7 +965,7 @@ ggplot(poutcome_both, aes(level, probability, color = model)) +
   scale_color_manual(values = model_colors, name = NULL) +
   labs(
     title = "Fitted subscription probability by previous outcome",
-    subtitle = "Same reference client. Completed-call points hold duration at 180 seconds.",
+    subtitle = "Reference client. Completed-call points hold duration at 180 seconds.",
     x = "Previous campaign outcome",
     y = "Fitted probability of subscription"
   ) +
@@ -972,7 +974,7 @@ ggplot(poutcome_both, aes(level, probability, color = model)) +
 
 Holding all other covariates fixed confirms that `poutcome == "success"` stands far apart from `unknown`, `failure`, and `other` in both equations, while the lower vertical position of the completed-call points reflects holding call duration fixed at 180 seconds.
 
-```{r duration-effect, fig.width=9}
+```{r duration-effect, fig.width=9, fig.cap="Slate line: median duration when subscribe is no (163.5 seconds). Teal line: median when subscribe is yes (423.5 seconds)."}
 duration_window <- quantile(train_full$duration, c(0.01, 0.99))
 duration_partial <- tibble(
   duration = seq(duration_window[1], duration_window[2], length.out = 120)
@@ -993,7 +995,7 @@ ggplot(duration_partial, aes(duration, probability)) +
   scale_y_continuous(labels = scales::percent) +
   labs(
     title = "Completed-call fitted probability against call duration",
-    subtitle = "Other covariates fixed at the reference client. Slate line: median duration when subscribe is no (163.5 seconds). Teal line: median when subscribe is yes (423.5 seconds).",
+    subtitle = "Reference client",
     x = "Last-contact duration (seconds)",
     y = "Fitted probability of subscription"
   ) +
@@ -1006,7 +1008,7 @@ Across the central 98% of call lengths, the partial logistic curve rises smoothl
 
 Before moving to predictive classification, we examine nonlinear and interaction structure—first inspecting the quadratic age curve on *bank-full*, and then testing whether quadratic age and a `campaign:poutcome` interaction improve fit on the macroeconomic extract (*bank-additional-full.csv*).
 
-```{r age-effect}
+```{r age-effect, fig.cap="Dashed lines mark the two minima, age 44.0 and age 44.5. The completed-call curve holds duration at 180 seconds."}
 age_grid <- tibble(age = seq(18, max(train_full$age), by = 1))
 age_new <- reference_full[rep(1, nrow(age_grid)), ]
 age_new$age_c <- age_grid$age - age_center_full
@@ -1040,7 +1042,7 @@ ggplot(age_both, aes(age, probability, color = model, fill = model)) +
   scale_fill_manual(values = model_colors, name = NULL) +
   labs(
     title = "Fitted subscription probability against age",
-    subtitle = "Same reference client. Dashed lines mark the two minima, age 44.0 and age 44.5. The completed-call curve holds duration at 180 seconds.",
+    subtitle = "Same reference client",
     x = "Age (years)",
     y = "Fitted probability of subscription"
   ) +
@@ -1123,12 +1125,12 @@ ggplot(camp_bins, aes(camp_bin, proportion)) +
     aes(ymin = pmax(0, proportion - 1.96 * se), ymax = pmin(1, proportion + 1.96 * se)),
     width = 0.15, color = "#253746"
   ) +
-  geom_text(aes(label = n), vjust = -0.5, size = 2.8, color = "#64748B") +
+  geom_text(aes(label = n), vjust = -4, size = 2.8, color = "#64748B") +
   facet_wrap(~ poutcome) +
   scale_y_continuous(labels = scales::percent, expand = expansion(mult = c(0, 0.16))) +
   labs(
     title = "Training subscription proportion by campaign count and previous outcome",
-    subtitle = "Macroeconomic training contacts. Intervals are Wald intervals on the proportion. Labels are contact counts.",
+    subtitle = "Macroeconomic training contacts. Wald intervals.",
     x = "Contacts in the current campaign",
     y = "Subscription proportion"
   ) +
@@ -1300,7 +1302,7 @@ ggplot(nr_grid, aes(nr.employed, probability)) +
   scale_y_continuous(labels = scales::percent) +
   labs(
     title = "Additive fitted probability against the employee-count indicator",
-    subtitle = "Macroeconomic reference client. Month is held at May. Band: pointwise Wald interval. Dashed line: training median.",
+    subtitle = "Reference client in May. Band: Wald interval. Dash: training median.",
     x = "Quarterly employee-count indicator",
     y = "Fitted probability"
   ) +
@@ -1353,7 +1355,7 @@ ggplot(scree, aes(component, proportion, fill = retained)) +
   scale_fill_manual(values = c("Retained" = "#298C81", "Not retained" = "#D9E2E8")) +
   labs(
     title = "Share of standardized macroeconomic variance",
-    subtitle = "Training contacts. Bars are component shares. The line is the cumulative share. Three components reach 90 percent.",
+    subtitle = "Training contacts",
     x = NULL, y = "Share of variance", fill = NULL
   ) +
   theme_bank
@@ -1773,7 +1775,7 @@ ggplot(roc_frame, aes(fpr, tpr, color = model)) +
     title = "Validation ROC curves",
     subtitle = paste0(
       "n = ", nrow(valid_add),
-      " validation contacts. Amber is campaign count and previous outcome. Slate adds duration to that logit."
+      "Validation contacts"
     ),
     x = "False positive rate (1 − specificity)",
     y = "True positive rate (sensitivity)",
