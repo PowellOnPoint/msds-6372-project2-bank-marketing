@@ -1,15 +1,18 @@
 ---
 title: "Whom to Call for a Deposit"
-subtitle: "MSDS 6372 · Applied Statistics: Inference and Modeling · Fall 2026"
 author: "Aaron Powell and Isabella Westlauer"
 date: "`r Sys.Date()`"
 output:
+  pdf_document:
+    toc: true
+    toc_depth: '3'
   html_document:
     toc: true
     toc_float: true
     toc_depth: 3
     df_print: paged
     code_folding: hide
+subtitle: 'MSDS 6372 · Applied Statistics: Inference and Modeling · Fall 2026'
 ---
 
 ```{r setup, include=FALSE}
@@ -1194,7 +1197,7 @@ stopifnot(
 )
 ```
 
-Both nonlinear extensions improve training fit on *bank-additional-full*: adding `I(age_c^2)` lowers training AIC by `r round(AIC(additive_linear) - AIC(additive_square), 1)` points ($p < 0.0001$), while adding the two `campaign:poutcome` interaction slopes yields a modest `r round(AIC(additive) - AIC(nonadditive), 1)`-point AIC gain ($p = `r format.pval(product_lrt[["Pr(>Chi)"]][2], digits = 2)`$). Both terms are retained in the nonadditive maximum-likelihood specification alongside `day_of_week`. To confirm that client-level predictors genuinely add explanatory value over macroeconomic regime indicators alone, we also run a 72-model two-term screen across *bank-additional-full*.
+Both nonlinear extensions improve training fit on *bank-additional-full*: adding `I(age_c^2)` lowers training AIC by `r round(AIC(additive_linear) - AIC(additive_square), 1)` points ($p < 0.0001$), while adding the two `campaign:poutcome` interaction slopes yields a modest `r round(AIC(additive) - AIC(nonadditive), 1)`-point AIC gain ($p = $`r format.pval(product_lrt[["Pr(>Chi)"]][2], digits = 2)`). Both terms are retained in the nonadditive maximum-likelihood specification alongside `day_of_week`. To confirm that client-level predictors genuinely add explanatory value over macroeconomic regime indicators alone, we also run a 72-model two-term screen across *bank-additional-full*.
 
 ```{r two-term-add}
 cont_add <- c(
@@ -1628,7 +1631,7 @@ The fitted tree partitions the training sample into `r tree_size` terminal leave
 
 ### Validation metrics
 
-We evaluate all six classifiers on the held-out validation set (*bank-additional.csv*, *n* = 4,119). Because the dataset contains no euro call cost or deposit margin, we cannot specify a Bayes cost-ratio cutoff, and the default 0.50 cutoff would sit well above the 10.95% validation prevalence. Instead, for each model we select the probability cutoff $c$ on the **training** ROC curve that maximizes Youden's $J$ statistic, $J(c) = 	ext{sensitivity}(c) + 	ext{specificity}(c) - 1$ (Youden, 1950), and apply that fixed threshold to validation predictions—following the broader principle of tuning cutoffs on training data rather than using an uncalibrated 0.50 rule under class imbalance (Tang, 2014; Laureano, 2018).
+We evaluate all six classifiers on the held-out validation set (*bank-additional.csv*, *n* = 4,119). Because the dataset contains no euro call cost or deposit margin, we cannot specify a Bayes cost-ratio cutoff, and the default 0.50 cutoff would sit well above the 10.95% validation prevalence. Instead, for each model we select the probability cutoff $c$ on the **training** ROC curve that maximizes Youden's $J$ statistic, $J(c) ={sensitivity}(c) + {specificity}(c) - 1$ (Youden, 1950), and apply that fixed threshold to validation predictions—following the broader principle of tuning cutoffs on training data rather than using an uncalibrated 0.50 rule under class imbalance (Tang, 2014; Laureano, 2018).
 
 In a marketing call-list setting, **sensitivity** (the proportion of true subscribers captured on the list) and **positive predictive value (PPV)** (the subscription yield among listed contacts, benchmarked against the 10.95% random-calling prevalence) govern operational effectiveness, alongside **specificity**, **negative predictive value (NPV)**, and threshold-free **AUROC** with 95% DeLong confidence intervals and paired DeLong tests.
 
@@ -1845,8 +1848,8 @@ stopifnot(
 
 The validation metrics establish three clear findings:
 
-1. **Impact of call duration:** The pre-call baseline (`campaign + poutcome`) achieves an AUROC of `r base_open_auroc_txt` (DeLong 95% CI: `r base_open_low_txt` to `r base_open_high_txt`). Adding call duration alone jumps AUROC by more than 0.21 points to `r base_dur_auroc_txt` (paired DeLong $p `r p_base_duration_txt`$), confirming that call length carries massive post-call ranking signal while belonging strictly to finished-call evaluation. Across the bank-marketing literature, realistic models that omit duration typically land near ~0.79–0.80 AUROC, whereas scores above ~0.90 generally include call duration, apply pre-evaluation resampling, or both (Moro et al., 2014; Kawasaki & Ueki, 2015; Alhakbani & al-Rifaie, 2016; Kaisar et al., 2024).
-2. **Superiority of regularized logistic regression over generative and tree rivals:** Among completed-call models, `PCA lasso` and `Lasso` share the highest validation AUROC at `r deploy_auroc_txt` (DeLong 95% CI: `r deploy_auroc_low_txt` to `r deploy_auroc_high_txt`), outperforming `Baseline with duration` (`r base_dur_auroc_txt`, paired DeLong $p `r format.pval(p_vs_base, digits = 3, eps = 0.0001)`$), `Tree` (`r formatC(tree_row$auroc, format = "f", digits = 3)`, paired DeLong $p = `r format.pval(p_tree_vs_logit, digits = 3, eps = 0.0001)`$), and `QDA` (`r formatC(qda_row$auroc, format = "f", digits = 3)`, paired DeLong $p = `r format.pval(p_qda_vs_logit, digits = 3, eps = 0.0001)`$). `QDA` suffers from violated Gaussianity and its inability to incorporate categorical predictors like `poutcome` and `month` —consistent with prior comparisons where discriminant models lag logistic regression outside narrow continuous settings (Tang, 2014; Laureano, 2018)— while `Tree` loses ranking granularity across its discrete terminal leaves.
+1. **Impact of call duration:** The pre-call baseline (`campaign + poutcome`) achieves an AUROC of `r base_open_auroc_txt` (DeLong 95% CI: `r base_open_low_txt` to `r base_open_high_txt`). Adding call duration alone jumps AUROC by more than 0.21 points to `r base_dur_auroc_txt` (paired DeLong $p =$`r p_base_duration_txt`), confirming that call length carries massive post-call ranking signal while belonging strictly to finished-call evaluation. Across the bank-marketing literature, realistic models that omit duration typically land near ~0.79–0.80 AUROC, whereas scores above ~0.90 generally include call duration, apply pre-evaluation resampling, or both (Moro et al., 2014; Kawasaki & Ueki, 2015; Alhakbani & al-Rifaie, 2016; Kaisar et al., 2024).
+2. **Superiority of regularized logistic regression over generative and tree rivals:** Among completed-call models, `PCA lasso` and `Lasso` share the highest validation AUROC at `r deploy_auroc_txt` (DeLong 95% CI: `r deploy_auroc_low_txt` to `r deploy_auroc_high_txt`), outperforming `Baseline with duration` (`r base_dur_auroc_txt`, paired DeLong $p `r format.pval(p_vs_base, digits = 3, eps = 0.0001)`$), `Tree` (`r formatC(tree_row$auroc, format = "f", digits = 3)`, paired DeLong $p =`r format.pval(p_tree_vs_logit, digits = 3, eps = 0.0001)`$), and `QDA` (`r formatC(qda_row$auroc, format = "f", digits = 3)`, paired DeLong $p = `r format.pval(p_qda_vs_logit, digits = 3, eps = 0.0001)`$). `QDA` suffers from violated Gaussianity and its inability to incorporate categorical predictors like `poutcome` and `month` —consistent with prior comparisons where discriminant models lag logistic regression outside narrow continuous settings (Tang, 2014; Laureano, 2018)— while `Tree` loses ranking granularity across its discrete terminal leaves.
 3. **Selection of `PCA lasso` and operational lift:** Because the paired DeLong test shows no statistical separation between `PCA lasso` and the raw-indicator `Lasso` ($p = `r format.pval(p_pca_vs_lasso, digits = 3)`$), we select `PCA lasso` for deployment so that correlated interest-rate and employment series enter through orthogonal regime components rather than collinear slopes. At its training Youden threshold (`r formatC(deploy_row$threshold, format = "f", digits = 3)`), `PCA lasso` captures `r formatC(100 * deploy_row$sensitivity, format = "f", digits = 1)`% of validation subscribers (`r deploy_row$tp` of `r deploy_row$tp + deploy_row$fn`) at `r formatC(100 * deploy_row$specificity, format = "f", digits = 1)`% specificity and achieves a PPV of `r deploy_ppv_txt`—nearly four times the `r deploy_prev_txt` baseline prevalence.
 
 ## Conclusions
