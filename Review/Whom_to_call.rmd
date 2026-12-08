@@ -74,8 +74,6 @@ The analysis has two objectives.
 1. Interpretation. Exploratory analysis and a logistic regression on the training contacts identify factors associated with a client's decision to subscribe.
 2. Prediction. Two simple logistic regressions are the baselines, one with call duration and one without it. Competing models are then compared on prediction metrics.
 
-Exploratory displays and an additive logistic regression compare a pre-call equation with a completed-call equation that adds call duration. The pre-call equation is the dial list. The predictive comparison scores the macroeconomic extract from one logit in campaign count and previous outcome, and from that same logit with duration added. Duration also enters the two penalized logits, the quadratic discriminant analysis, and the classification tree. Those four scores describe a finished call.
-
 Exploratory displays and an additive logistic regression compare a pre-call equation with a completed-call equation that adds call duration. The pre-call equation is the dial list. Across prior bank-marketing studies, realistic models that exclude current-call duration typically reach AUROC values around 0.79–0.80, whereas scores above 0.90 frequently incorporate call duration, pre-evaluation class resampling, or both (Moro et al., 2014; Kawasaki & Ueki, 2015; Alhakbani & al-Rifaie, 2016; Kaisar et al., 2024). In our predictive comparison, the `campaign + poutcome` baseline is evaluated without duration, while the completed-call baseline (`campaign + poutcome + duration`), the two penalized logits (`Lasso` and `PCA lasso`), quadratic discriminant analysis (`QDA`), and the classification tree (`Tree`) include call duration so they describe finished calls rather than pre-call dial selection (Moro et al., 2011).
 
 ## Data Exploration
@@ -1198,7 +1196,7 @@ stopifnot(
 )
 ```
 
-Both nonlinear extensions improve training fit on *bank-additional-full*: adding `I(age_c^2)` lowers training AIC by `r round(AIC(additive_linear) - AIC(additive_square), 1)` points ($p < 0.0001$), while adding the two `campaign:poutcome` interaction slopes yields a modest `r round(AIC(additive) - AIC(nonadditive), 1)`-point AIC gain ($p = $`r format.pval(product_lrt[["Pr(>Chi)"]][2], digits = 2)`). Both terms are retained in the nonadditive maximum-likelihood specification alongside `day_of_week`. To confirm that client-level predictors genuinely add explanatory value over macroeconomic regime indicators alone, we also run a 72-model two-term screen across *bank-additional-full*.
+Both nonlinear extensions improve training fit on *bank-additional-full*: adding `I(age_c^2)` lowers training AIC by `r round(AIC(additive_linear) - AIC(additive_square), 1)` points ($p < 0.0001$), while adding the two `campaign:poutcome` interaction slopes yields a modest `r round(AIC(additive) - AIC(nonadditive), 1)`-point AIC gain ($p = `r format.pval(product_lrt[["Pr(>Chi)"]][2], digits = 2)`$). Both terms are retained in the nonadditive maximum-likelihood specification alongside `day_of_week`. To confirm that client-level predictors genuinely add explanatory value over macroeconomic regime indicators alone, we also run a 72-model two-term screen across *bank-additional-full*.
 
 ```{r two-term-add}
 cont_add <- c(
@@ -1308,7 +1306,7 @@ stopifnot(
 )
 ```
 
-Even with calendar month held fixed at May, a 100-unit increase in the quarterly employee-count indicator multiplies subscription odds by **0.33** (95% CI: 0.31 to 0.35)—meaning subscription rates rose markedly during weaker labor-market quarters of the 2008–2010 downturn, when clients sought safer yield vehicles or the bank intensified deposit acquisition. Because this indicator reflects external economic conditions rather than a controllable targeting lever, and because its training bounds (4,963.6 to 5,228.1) define the safe domain against extrapolation, we next evaluate whether all five macroeconomic series collapse into a lower-dimensional regime via principal component analysis (PCA).
+Even with calendar month held fixed at May, a 100-unit increase in the quarterly employee-count indicator multiplies subscription odds by **0.33** (95% CI: 0.31 to 0.35)—meaning subscription rates rose markedly during weaker labor-market quarters of the 2008–2010 downturn, when clients sought safer yield vehicles or the bank intensified deposit acquisition. Since this indicator reflects external economic conditions rather than a controllable targeting lever, and because its training bounds (4,963.6 to 5,228.1) define the safe domain against extrapolation, we next evaluate whether all five macroeconomic series collapse into a lower-dimensional regime via principal component analysis (PCA).
 
 An unscaled decomposition would be dominated entirely by `nr.employed` due to its ~5,000 scale, so we standardize all five macroeconomic columns to zero mean and unit variance on the training set before extracting components, applying the 90 percent cumulative variance threshold.
 

@@ -2896,14 +2896,6 @@ compared on prediction metrics.</li>
 </ol>
 <p>Exploratory displays and an additive logistic regression compare a
 pre-call equation with a completed-call equation that adds call
-duration. The pre-call equation is the dial list. The predictive
-comparison scores the macroeconomic extract from one logit in campaign
-count and previous outcome, and from that same logit with duration
-added. Duration also enters the two penalized logits, the quadratic
-discriminant analysis, and the classification tree. Those four scores
-describe a finished call.</p>
-<p>Exploratory displays and an additive logistic regression compare a
-pre-call equation with a completed-call equation that adds call
 duration. The pre-call equation is the dial list. Across prior
 bank-marketing studies, realistic models that exclude current-call
 duration typically reach AUROC values around 0.79–0.80, whereas scores
@@ -4782,12 +4774,12 @@ logit</td>
 <em>bank-additional-full</em>: adding <code>I(age_c^2)</code> lowers
 training AIC by 18.4 points (<span class="math inline">\(p &lt;
 0.0001\)</span>), while adding the two <code>campaign:poutcome</code>
-interaction slopes yields a modest 3.4-point AIC gain ($p = $0.025).
-Both terms are retained in the nonadditive maximum-likelihood
-specification alongside <code>day_of_week</code>. To confirm that
-client-level predictors genuinely add explanatory value over
-macroeconomic regime indicators alone, we also run a 72-model two-term
-screen across <em>bank-additional-full</em>.</p>
+interaction slopes yields a modest 3.4-point AIC gain (<span class="math inline">\(p = 0.025\)</span>). Both terms are retained in
+the nonadditive maximum-likelihood specification alongside
+<code>day_of_week</code>. To confirm that client-level predictors
+genuinely add explanatory value over macroeconomic regime indicators
+alone, we also run a 72-model two-term screen across
+<em>bank-additional-full</em>.</p>
 <pre class="r"><code>cont_add &lt;- c(
   &quot;age&quot;, &quot;campaign&quot;, &quot;previous&quot;,
   &quot;emp.var.rate&quot;, &quot;cons.price.idx&quot;, &quot;cons.conf.idx&quot;, &quot;euribor3m&quot;, &quot;nr.employed&quot;
@@ -4950,12 +4942,12 @@ the quarterly employee-count indicator multiplies subscription odds by
 <strong>0.33</strong> (95% CI: 0.31 to 0.35)—meaning subscription rates
 rose markedly during weaker labor-market quarters of the 2008–2010
 downturn, when clients sought safer yield vehicles or the bank
-intensified deposit acquisition. Because this indicator reflects
-external economic conditions rather than a controllable targeting lever,
-and because its training bounds (4,963.6 to 5,228.1) define the safe
-domain against extrapolation, we next evaluate whether all five
-macroeconomic series collapse into a lower-dimensional regime via
-principal component analysis (PCA).</p>
+intensified deposit acquisition. Since this indicator reflects external
+economic conditions rather than a controllable targeting lever, and
+because its training bounds (4,963.6 to 5,228.1) define the safe domain
+against extrapolation, we next evaluate whether all five macroeconomic
+series collapse into a lower-dimensional regime via principal component
+analysis (PCA).</p>
 <p>An unscaled decomposition would be dominated entirely by
 <code>nr.employed</code> due to its ~5,000 scale, so we standardize all
 five macroeconomic columns to zero mean and unit variance on the
